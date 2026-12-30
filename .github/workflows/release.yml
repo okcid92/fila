@@ -25,7 +25,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ./dist/*.deb
-          kali-macos-suite --help
+          fila --help
 
       - name: Publier la release
         env:
@@ -34,5 +34,5 @@ jobs:
           TAG="v1.0.${{ github.run_number }}"
           gh release create "$TAG" dist/*.deb \
             --target "$GITHUB_SHA" \
-            --title "Kali macOS Suite $TAG" \
+            --title "Fila $TAG" \
             --generate-notes

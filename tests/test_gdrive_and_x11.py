@@ -32,7 +32,7 @@ def test_spotlight_geometry_centered_upper_third() -> None:
 
 def test_gdrive_mountpoint_layout_and_never_in_repo() -> None:
     mp = get_mountpoint("gdrive")
-    assert "kali-macos-suite" in mp
+    assert "fila" in mp
     assert "mounts" in mp
     # Le point de montage vit sous ~/.local/share, jamais dans le dépôt
     assert str(Path.home()) in mp

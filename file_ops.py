@@ -1,5 +1,5 @@
 """
-file_ops.py — Opérations fichiers sécurisées et asynchrones pour Kali macOS Suite.
+file_ops.py — Opérations fichiers sécurisées et asynchrones pour Fila.
 
 Gère le presse-papiers interne (copier/couper/coller), le renommage, la création
 de dossiers, la mise à la corbeille (via send2trash avec fallback Gio.File.trash),

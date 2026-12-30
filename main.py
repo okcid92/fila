@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-main.py — Point d'entrée principal de Kali macOS Suite (Finder + Quick Look + Spotlight).
+main.py — Point d'entrée principal de Fila (Finder + Quick Look + Spotlight).
 
 Instance unique (Gio.ApplicationFlags.HANDLES_COMMAND_LINE) :
     python3 main.py              # Lance Finder + Spotlight prêt en arrière-plan
@@ -19,27 +19,52 @@ from pathlib import Path
 from typing import Optional
 
 import gi
+from gi.repository import Gio, GLib
+
+APP_ID = "org.kali.Fila"  # aussi le nom du .desktop et de l'icône
+
+
+def forward_to_running() -> Optional[int]:
+    """Transmet la commande à l'instance en cours, ou None s'il n'y en a pas.
+
+    Appelé avant de charger GTK, pour que les raccourcis clavier répondent vite.
+    """
+    app = Gio.Application(
+        application_id=APP_ID,
+        flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE | Gio.ApplicationFlags.IS_LAUNCHER,
+    )
+    try:
+        app.register(None)
+    except GLib.Error:
+        return None
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__" and not {"-h", "--help"} & set(sys.argv[1:]):
+    _status = forward_to_running()
+    if _status is not None:
+        raise SystemExit(_status)
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gio, Gtk
+from gi.repository import Gtk
 
 APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 import theme
+from app_paths import migrate_config
 from app_settings import AppSettings
 from finder_window import FinderWindow
 from spotlight_window import SpotlightWindow
 
-APP_ID = "org.kali.MacosSuite"
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog="kali-macos-suite",
-        description="Kali macOS Suite : Finder (Miller Columns + Quick Look) et Spotlight",
+        prog="fila",
+        description="Fila : Finder (Miller Columns + Quick Look) et Spotlight",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
@@ -71,7 +96,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-class KaliMacosApp(Gtk.Application):
+class FilaApp(Gtk.Application):
     """Application GTK4 unique pilotant Finder et Spotlight."""
 
     def __init__(self) -> None:
@@ -89,6 +114,7 @@ class KaliMacosApp(Gtk.Application):
 
     def do_startup(self) -> None:
         Gtk.Application.do_startup(self)
+        Gtk.Window.set_default_icon_name(APP_ID)
         # Action globale pour quitter proprement (Ctrl+Q)
         quit_action = Gio.SimpleAction.new("quit", None)
         quit_action.connect("activate", lambda _a, _p: self.quit())
@@ -164,6 +190,19 @@ class KaliMacosApp(Gtk.Application):
         finder._navigate_to(path)
         finder.present()
 
+    @staticmethod
+    def _raise_finder(finder: FinderWindow) -> None:
+        """Amène le Finder au premier plan, même depuis un raccourci clavier global.
+
+        Sous Wayland, GNOME refuse le focus à une fenêtre déjà ouverte si la commande
+        n'a pas de jeton d'activation (une notification s'affiche à la place) ; une
+        fenêtre réaffichée, elle, l'obtient.
+        """
+        wayland = "Wayland" in type(finder.get_display()).__name__
+        if wayland and finder.get_visible() and not finder.is_active():
+            finder.set_visible(False)
+        finder.present()
+
     def _toggle_spotlight(self) -> None:
         self._ensure_spotlight().toggle()
 
@@ -204,7 +243,7 @@ class KaliMacosApp(Gtk.Application):
 
         if args.finder:
             finder = self._ensure_finder(initial_path=initial_path)
-            finder.present()
+            self._raise_finder(finder)
             return 0
 
         # Mode par défaut : Finder ouvert + Spotlight prêt en arrière-plan
@@ -219,7 +258,8 @@ def main() -> int:
     if any(arg in ("-h", "--help") for arg in sys.argv[1:]):
         parse_args(sys.argv[1:])
         return 0
-    app = KaliMacosApp()
+    migrate_config()
+    app = FilaApp()
     return app.run(sys.argv)
 
 

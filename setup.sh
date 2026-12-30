@@ -4,7 +4,7 @@ set -euo pipefail
 # Script d'installation des dépendances pour Kali Linux / Debian (Xfce)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-echo "=== Installation des dépendances pour Kali macOS Suite ==="
+echo "=== Installation des dépendances pour Fila ==="
 
 if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update
@@ -16,11 +16,7 @@ else
 fi
 
 echo ""
-echo "Installation du lanceur .desktop utilisateur..."
-APPS_DIR="${HOME}/.local/share/applications"
-mkdir -p "${APPS_DIR}"
-sed "s|/home/okcid/Documents/kali-deb/kali-macos-suite|${SCRIPT_DIR}|g" \
-    "${SCRIPT_DIR}/kali-macos-suite.desktop" > "${APPS_DIR}/kali-macos-suite.desktop"
+"${SCRIPT_DIR}/install.sh"
 
 echo ""
 echo "Vérification de l'environnement Python/GTK4..."
@@ -41,4 +37,4 @@ PY
 
 echo ""
 echo "Installation terminée ! Lancez l'application avec :"
-echo "  python3 ${SCRIPT_DIR}/main.py"
+echo "  fila        (ou python3 ${SCRIPT_DIR}/main.py)"

@@ -17,7 +17,8 @@ python3 -m pytest -v
 python3 -m pytest tests/test_file_ops.py::test_split_filename_stem_suffix
 python3 -m compileall -q -x '\.git' .        # the only code check CI runs
 
-bash packaging/build-deb.sh 1.0.0            # -> dist/kali-macos-suite_1.0.0_all.deb
+bash packaging/build-deb.sh 1.0.0            # -> dist/fila_1.0.0_all.deb
+./install.sh [--raccourcis]                  # user install in ~/.local (a copy), optional GNOME shortcuts
 ```
 
 - No linter or formatter is configured.
@@ -29,11 +30,15 @@ bash packaging/build-deb.sh 1.0.0            # -> dist/kali-macos-suite_1.0.0_al
 - **Every push to `main` publishes a GitHub release** (`v1.0.<run_number>`) containing the `.deb`. CI does not run pytest, so run it before pushing.
 - `build-deb.sh` ships only root-level `*.py` files, `style.css` and `icons/**/*.svg`. Modules in a subdirectory or other asset files need a change to that script.
 - System dependencies are listed in three places: `setup.sh`, the `Depends`/`Recommends` fields in `build-deb.sh`, and the README. Only Python, PyGObject and GTK4 are hard dependencies; everything else (send2trash, poppler, ffmpeg, git, gvfs, rclone, python3-xlib) is optional and the code must degrade gracefully without it.
-- CI runs `kali-macos-suite --help` without a display, which is why `main()` handles `--help` before starting GTK.
+- CI runs `fila --help` without a display, which is why `main()` handles `--help` before starting GTK.
 
 ## Architecture
 
-`KaliMacosApp` (`main.py`) owns at most one `FinderWindow` and one `SpotlightWindow` and connects them through constructor callbacks; the two windows never import each other. Closing the Finder quits the app unless it is resident (`--resident` or `--spotlight`).
+The app is called Fila (formerly Kali macOS Suite; the repo directory keeps the old name). `APP_ID`, the installed `.desktop` file and the icon must share the name `org.kali.Fila`, or GNOME shows a generic icon. `app_paths.py` defines the config and data folders and migrates the old config folder.
+
+When an instance is running, `main.py` forwards the command line before importing GTK (`forward_to_running()`), which keeps global shortcuts fast: keep heavy imports below that block. GNOME gives shortcut commands no activation token, so `_raise_finder()` remaps the window on Wayland to get focus.
+
+`FilaApp` (`main.py`) owns at most one `FinderWindow` and one `SpotlightWindow` and connects them through constructor callbacks; the two windows never import each other. Closing the Finder quits the app unless it is resident (`--resident` or `--spotlight`).
 
 Layers:
 - **UI**: `finder_window.py` is the Finder controller, with two mixins that use its state: `finder_menus.py` (menu model and context menu) and `finder_integrations.py` (Git, servers, Drive). `finder_views.py` holds the views, which only report events through callbacks; `finder_dialogs.py` the secondary windows (`MacDialog` is the base for every dialog). `quicklook.py` and `spotlight_window.py` are separate windows.
@@ -42,7 +47,7 @@ Layers:
 
 ### Settings, actions and shortcuts
 
-`AppSettings` validates and persists every preference and notifies listeners. Menus, switches and shortcuts only call `settings.set()`; `FinderWindow._on_setting_changed` and `KaliMacosApp._apply_theme` react. A new preference needs an entry in `DEFAULTS` (and `CHOICES` if it is an enum).
+`AppSettings` validates and persists every preference and notifies listeners. Menus, switches and shortcuts only call `settings.set()`; `FinderWindow._on_setting_changed` and `FilaApp._apply_theme` react. A new preference needs an entry in `DEFAULTS` (and `CHOICES` if it is an enum).
 
 Every Finder command is a `win.*` action. The accelerators in `finder_menus.py` are display only: the real key mapping is the table in `FinderWindow._shortcut`, so update both.
 
@@ -60,7 +65,7 @@ All listings go through `_fetch()`, which handles real folders, search results a
 
 ### Locations: local paths and URIs
 
-A location string is a local path, a remote URI (`sftp://`, `smb://`) or a virtual listing (`recents://`, `tag://Rouge`). Check `_is_local_dir()` before creating, pasting or dropping anything. Use the `gio_location.py` helpers (`normalize_location`, `join_location`, `parent_location`, `to_gfile`) rather than `os.path`: `os.path.abspath` corrupts URIs. `file_ops.py`, Git and directory monitoring only support local paths. Google Drive is a local path, since rclone mounts it through FUSE under `~/.local/share/kali-macos-suite/mounts/<remote>`.
+A location string is a local path, a remote URI (`sftp://`, `smb://`) or a virtual listing (`recents://`, `tag://Rouge`). Check `_is_local_dir()` before creating, pasting or dropping anything. Use the `gio_location.py` helpers (`normalize_location`, `join_location`, `parent_location`, `to_gfile`) rather than `os.path`: `os.path.abspath` corrupts URIs. `file_ops.py`, Git and directory monitoring only support local paths. Google Drive is a local path, since rclone mounts it through FUSE under `~/.local/share/fila/mounts/<remote>`.
 
 ### Safety rules to preserve
 
@@ -75,7 +80,7 @@ A location string is a local path, a remote URI (`sftp://`, `smb://`) or a virtu
 
 ### Persistent state
 
-`~/.config/kali-macos-suite/` holds `settings.json`, `favorites.json` (sidebar; entries have `kind` `local` or `remote`), `tags.json` (paths known to have tags; the file attribute is authoritative) and `spotlight_usage.json` (ranking). `AppSettings`, `FavoritesStore`, `TagIndex` and `UsageStore` accept a `path` argument; use it in tests to avoid touching the real files.
+`~/.config/fila/` holds `settings.json`, `favorites.json` (sidebar; entries have `kind` `local` or `remote`), `tags.json` (paths known to have tags; the file attribute is authoritative) and `spotlight_usage.json` (ranking). `AppSettings`, `FavoritesStore`, `TagIndex` and `UsageStore` accept a `path` argument; use it in tests to avoid touching the real files.
 
 ### Spotlight placement (X11 and Wayland)
 

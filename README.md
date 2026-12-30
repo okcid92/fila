@@ -1,4 +1,4 @@
-# Kali macOS Suite
+# Fila
 
 Application de bureau native **Python 3 / GTK4 / PyGObject** (sans libadwaita) pour **Kali Linux (Xfce / X11)** réunissant :
 
@@ -39,7 +39,9 @@ kali-macos-suite/
 ├── style.css                # Feuille de style (couleurs nommées, définies par theme.py)
 ├── packaging/build-deb.sh   # Constructeur de paquet Debian (.deb)
 ├── .github/workflows/release.yml # Release automatique GitHub Actions
-├── kali-macos-suite.desktop # Lanceur bureau Xfce/freedesk
+├── fila.desktop             # Lanceur (installé sous le nom org.kali.Fila.desktop)
+├── install.sh               # Installation pour l'utilisateur, sans sudo
+├── app_paths.py             # Dossiers de réglages et de données
 ├── setup.sh                 # Installation des dépendances + lanceur utilisateur
 ├── requirements.txt         # Dépendances Python
 └── tests/                   # Suite pytest (calculatrice, file_ops, URI, Git, Spotlight)
@@ -66,6 +68,15 @@ Paquets Debian/Kali installés par `setup.sh` :
 - `python3-xlib` (placement de Spotlight en haut de l'écran sous X11)
 
 ---
+
+### Installer sans sudo
+
+```bash
+./install.sh               # application, icône et lanceur dans ~/.local
+./install.sh --raccourcis  # et les raccourcis GNOME
+```
+
+C'est une copie : relancez `./install.sh` après avoir modifié le code.
 
 ## Utilisation & instance unique
 
@@ -137,14 +148,15 @@ Tapez un chemin : `~/Documents/`, `/etc/hosts`, `Documents/notes.txt` (relatif a
 | `Ctrl+Entrée`          | Ouvrir dans le Finder                                                 |
 | `Échap`                | Quitter la navigation et revenir à la recherche, puis fermer Spotlight |
 
-### Raccourci global Xfce (`Ctrl+Espace`) pour Spotlight
+### Raccourcis globaux
 
-1. **Paramètres** → **Clavier** → **Raccourcis d'applications** → **Ajouter**.
-2. Commande :
-   ```bash
-   python3 /chemin/vers/kali-macos-suite/main.py --spotlight
-   ```
-3. Touches : **`Ctrl+Espace`**.
+**GNOME** : `./install.sh --raccourcis` règle `Alt+Espace` (Spotlight) et `Super+E` (Finder). `Alt+Espace` n'ouvre alors plus le menu de la fenêtre ; pour revenir en arrière, supprimez les deux raccourcis « Fila » dans **Paramètres** → **Clavier**, puis :
+
+```bash
+gsettings reset org.gnome.desktop.wm.keybindings activate-window-menu
+```
+
+**Xfce** : **Paramètres** → **Clavier** → **Raccourcis d'applications** → **Ajouter**, avec les commandes `fila --spotlight` et `fila --finder`.
 
 ---
 
@@ -152,7 +164,7 @@ Tapez un chemin : `~/Documents/`, `/etc/hosts`, `Documents/notes.txt` (relatif a
 
 - **Positionnement exact** : GTK4 a supprimé `gtk_window_move()` (utilisé par GTK3). Sous X11, l'application place elle-même Spotlight vers le haut du moniteur actif grâce à `python3-xlib`. Sous Wayland, la fenêtre est agrandie par une zone transparente pour que la barre apparaisse à la même hauteur, si le bureau centre les nouvelles fenêtres (cas de GNOME). Sous X11 sans ce paquet, le placement est délégué au gestionnaire de fenêtres (sous Xfce : **Paramètres** → **Peaufinage des fenêtres** → onglet **Placement**).
 - **Transparence & ombres** : les coins arrondis et l'ombre portée CSS de Spotlight nécessitent que le compositeur Xfwm4 soit activé (**Paramètres** → **Peaufinage des fenêtres** → onglet **Compositeur** → _Activer le compositeur d'affichage_). Sans compositeur, le fond autour des coins arrondis peut apparaître opaque.
-- **Keep-above** : GTK4 ne fournit plus `set_keep_above()` en API portable ; le raccourci `Ctrl+Espace` appelle `present()` pour ramener Spotlight au premier plan.
+- **Keep-above** : GTK4 ne fournit plus `set_keep_above()` en API portable ; le raccourci global appelle `present()` pour ramener Spotlight au premier plan.
 
 ---
 

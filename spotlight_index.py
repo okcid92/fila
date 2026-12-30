@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote
 
-CONFIG_DIR = Path.home() / ".config" / "kali-macos-suite"
+from app_paths import CONFIG_DIR
+
 USAGE_PATH = CONFIG_DIR / "spotlight_usage.json"
 
 IGNORED_DIRS = {

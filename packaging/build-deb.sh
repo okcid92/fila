@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Usage : packaging/build-deb.sh [version]   ->  dist/kali-macos-suite_<version>_all.deb
+# Usage : packaging/build-deb.sh [version]   ->  dist/fila_<version>_all.deb
 set -euo pipefail
 
 VERSION="${1:-0.0.0}"
-NAME="kali-macos-suite"
+NAME="fila"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT"
 [ -f "$SRC/main.py" ] || SRC="$ROOT/$NAME"
@@ -23,21 +23,9 @@ exec python3 /usr/share/$NAME/main.py "\$@"
 SH
 chmod 755 "$PKG/usr/bin/$NAME"
 
-desktop() { # fichier, nom, option, icône
-    local target="$PKG/usr/share/applications/$1.desktop"
-    cat > "$target" <<DESK
-[Desktop Entry]
-Type=Application
-Name=$2
-Exec=$NAME $3
-Icon=$4
-Terminal=false
-Categories=Utility;GTK;
-DESK
-    chmod 644 "$target"
-}
-desktop "$NAME-finder" "Finder" "--finder" "system-file-manager"
-desktop "$NAME-spotlight" "Spotlight" "--spotlight" "system-search"
+install -m 644 "$SRC/fila.desktop" "$PKG/usr/share/applications/org.kali.Fila.desktop"
+install -D -m 644 "$SRC/icons/hicolor/scalable/apps/org.kali.Fila.svg" \
+    "$PKG/usr/share/icons/hicolor/scalable/apps/org.kali.Fila.svg"
 
 cat > "$PKG/DEBIAN/control" <<CTL
 Package: $NAME
@@ -48,8 +36,11 @@ Architecture: all
 Depends: python3, python3-gi, gir1.2-gtk-4.0
 Recommends: python3-send2trash, poppler-utils, git, gvfs-backends, gvfs-fuse, rclone, fuse3, python3-xlib
 Suggests: ffmpeg
+Conflicts: kali-macos-suite
+Replaces: kali-macos-suite
+Provides: kali-macos-suite
 Maintainer: Dicko Alou <noreply@users.noreply.github.com>
-Description: Finder et Spotlight facon macOS pour Kali Linux
+Description: Fila, Finder et Spotlight facon macOS pour Kali Linux
 CTL
 
 dpkg-deb --build --root-owner-group "$PKG" "$ROOT/dist/${NAME}_${VERSION}_all.deb"

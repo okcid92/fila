@@ -5,7 +5,7 @@ Principes de sécurité :
 - Aucun client ID ni secret OAuth n'est stocké dans le dépôt.
 - L'utilisateur configure son propre client ID OAuth via `rclone config`.
 - Gestion propre du mode hors-ligne (timeout, absence de réseau, rclone absent).
-- Le point de montage est ~/.local/share/kali-macos-suite/mounts/<remote>.
+- Le point de montage est ~/.local/share/fila/mounts/<remote>.
 - fuse3 requis pour `rclone mount`.
 """
 
@@ -26,7 +26,9 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import GLib
 
-MOUNT_BASE = Path.home() / ".local" / "share" / "kali-macos-suite" / "mounts"
+from app_paths import DATA_DIR
+
+MOUNT_BASE = DATA_DIR / "mounts"
 
 
 @dataclass

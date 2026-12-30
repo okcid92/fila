@@ -1,5 +1,5 @@
 """
-app_settings.py — Réglages persistés de la suite (~/.config/kali-macos-suite/settings.json).
+app_settings.py — Réglages persistés de la suite (~/.config/fila/settings.json).
 
 Sans dépendance GTK. Les valeurs inconnues ou invalides sont remplacées par les
 valeurs par défaut : un fichier abîmé ne doit jamais empêcher le démarrage.
@@ -11,7 +11,9 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-SETTINGS_PATH = Path.home() / ".config" / "kali-macos-suite" / "settings.json"
+from app_paths import CONFIG_DIR
+
+SETTINGS_PATH = CONFIG_DIR / "settings.json"
 
 DEFAULTS: dict[str, Any] = {
     "appearance": "auto",       # auto | light | dark

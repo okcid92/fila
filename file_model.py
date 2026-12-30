@@ -19,6 +19,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, GLib, GObject
 
+from app_paths import CONFIG_DIR
 from file_tags import TAG_ORDER, parse_tags, unescape_gio
 from gio_location import is_remote_location, join_location, to_gfile, to_uri
 
@@ -39,14 +40,13 @@ ENUM_ATTRS = ",".join(
     ]
 )
 
-CONFIG_DIR = Path.home() / ".config" / "kali-macos-suite"
 FAVORITES_PATH = CONFIG_DIR / "favorites.json"
 
 
 class FileItem(GObject.Object):
     """Élément de fichier/dossier compatible Gio.ListStore / Gtk.ListView / Gtk.ColumnView."""
 
-    __gtype_name__ = "KaliMacosFileItem"
+    __gtype_name__ = "FilaFileItem"
 
     def __init__(
         self,

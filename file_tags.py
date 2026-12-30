@@ -16,8 +16,10 @@ import re
 from pathlib import Path
 from typing import Iterable, Optional
 
+from app_paths import CONFIG_DIR
+
 XATTR_NAME = "user.xdg.tags"
-INDEX_PATH = Path.home() / ".config" / "kali-macos-suite" / "tags.json"
+INDEX_PATH = CONFIG_DIR / "tags.json"
 
 # (nom affiché, classe CSS)
 TAGS: tuple[tuple[str, str], ...] = (

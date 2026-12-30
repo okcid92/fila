@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Fila
+GenericName=Gestionnaire de fichiers et lanceur
+Comment=Finder, Coup d'œil et Spotlight
+Exec=fila
+Icon=org.kali.Fila
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=finder;spotlight;quicklook;fichiers;lanceur;recherche;
+StartupNotify=true
+Actions=spotlight;
+
+[Desktop Action spotlight]
+Name=Ouvrir Spotlight
+Exec=fila --spotlight
