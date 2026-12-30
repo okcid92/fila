@@ -122,7 +122,7 @@ scale > trough { background: @fill_strong; min-height: 3px; border-radius: 9px; 
 scale > trough > highlight { margin: 0; min-width: 0; background: @accent; min-height: 3px; border-radius: 9px; border: none; }
 scale > trough > slider { background: #fff; min-width: 14px; min-height: 14px; margin: -6px; border: 1px solid @line_strong; box-shadow: 0 1px 2px rgba(0,0,0,0.2); border-radius: 99px; }
 progressbar > trough { background: @fill_strong; min-height: 5px; border-radius: 9px; border: none; }
-progressbar > trough > progress { background: @accent; min-height: 5px; border-radius: 9px; border: none; }
+progressbar > trough > progress { margin: 0; background: @accent; min-height: 5px; border-radius: 9px; border: none; }
 paned > separator { background: @line; min-width: 1px; }
 
 /* ---------- Barre latérale ---------- */
@@ -291,5 +291,8 @@ list.spotlight-results > row:selected { background: @accent; color: #fff; }
 .spotlight-result-sub { font-size: 11.500px; color: @fg_dim; }
 .spotlight-badge { font-size: 11.500px; color: @fg_dim; }
 list.spotlight-results > row:selected .spotlight-result-sub, list.spotlight-results > row:selected .spotlight-badge { color: rgba(255,255,255,0.85); }
+.disk-list { background: transparent; color: @fg; }
+.disk-list > row { padding: 6px 12px; min-height: 26px; }
+.disk-list > row:selected { background: @fill_strong; color: @fg; }
 .spotlight-index { padding: 8px 14px 10px; font-size: 11.500px; color: @fg_dim; }
 .spotlight-answer { font-size: 26px; font-weight: 300; }

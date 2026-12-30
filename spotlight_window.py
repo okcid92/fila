@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import configparser
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -36,10 +37,12 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 from app_icons import app_icon_image
 from app_settings import AppSettings
 from calculator import safe_calculate
+from clipboard_history import ClipboardHistory, one_line, parse_clipboard_query
 from file_index import index_status, progress_text, search_index
 from file_model import folder_icon_name
 from file_ops import open_with_default_app, run_command_in_terminal
 from finder_dialogs import MacDialog, push_button
+from quicklook import QuickLookWindow
 from spotlight_index import (
     FileIndex,
     FolderEntry,
@@ -54,6 +57,7 @@ from spotlight_index import (
     relevant_score,
     split_hits,
 )
+from web_answers import MoneyQuery, convert_money_sync, define_sync, parse_definition, parse_money, word_url
 from web_suggest import Suggestion, fetch_suggestions_sync, google_url
 from x11_window import TOP_RATIO, position_window_top_center_x11
 
@@ -89,8 +93,19 @@ class SpotlightResult:
     token: int = 0
 
 
+def lock_command(desktop: Optional[str] = None) -> list[str]:
+    """Commande de verrouillage adaptée au bureau."""
+    desktop = (os.environ.get("XDG_CURRENT_DESKTOP", "") if desktop is None else desktop).upper()
+    if "GNOME" in desktop:
+        return ["gdbus", "call", "--session", "--dest", "org.gnome.ScreenSaver",
+                "--object-path", "/org/gnome/ScreenSaver", "--method", "org.gnome.ScreenSaver.Lock"]
+    if "XFCE" in desktop and shutil.which("xflock4"):
+        return ["xflock4"]
+    return ["loginctl", "lock-session"]
+
+
 _SYSTEM_ACTIONS: list[tuple[str, str, str, list[str]]] = [
-    ("Verrouiller l'écran", "Verrouille la session Xfce", "system-lock-screen-symbolic", ["xflock4"]),
+    ("Verrouiller l'écran", "Verrouille la session", "system-lock-screen-symbolic", lock_command()),
     ("Mettre en veille", "Suspendre l'ordinateur", "system-suspend-symbolic", ["systemctl", "suspend"]),
     ("Redémarrer", "Redémarrer le système", "system-reboot-symbolic", ["systemctl", "reboot"]),
     ("Éteindre", "Arrêter le système", "system-shutdown-symbolic", ["systemctl", "poweroff"]),
@@ -179,6 +194,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         on_open_folder: Optional[Callable[[str], None]] = None,
         on_quit: Optional[Callable[[], None]] = None,
         settings: Optional[AppSettings] = None,
+        clipboard: Optional[ClipboardHistory] = None,
     ) -> None:
         super().__init__(
             application=app,
@@ -194,6 +210,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._on_open_folder = on_open_folder
         self._on_quit = on_quit
         self._settings = settings
+        self._clipboard = clipboard
+        self._quicklook: Optional[QuickLookWindow] = None
 
         self._apps: list[DesktopApp] = []
         self._apps_by_path: dict[str, DesktopApp] = {}
@@ -389,6 +407,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self.show_spotlight()
 
     def _on_active_changed(self, _win: Gtk.Window, _pspec: object) -> None:
+        if self._previewing():
+            return
         if self._allow_focus_hide and not self._confirm_open and not self.is_active() and self.get_visible():
             self.set_visible(False)
 
@@ -422,10 +442,13 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             self._execute_selected()
             return True
+        if ctrl and keyval in (Gdk.KEY_y, Gdk.KEY_Y):
+            self._preview_selected()
+            return True
         # Tab ou → : entrer dans le dossier sélectionné (→ seulement en fin de texte)
         shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
         if keyval == Gdk.KEY_Tab and not ctrl:
-            return self._browse_into_selected()
+            return self._browse_into_selected() or self._preview_selected()
         if keyval == Gdk.KEY_Right and not ctrl and not shift and self._cursor_at_end():
             return self._browse_into_selected()
         # ← ou Backspace (champ vide) : remonter d'un niveau
@@ -437,6 +460,54 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self._browse_up()
             return True
         return False
+
+    # -- Aperçu (coup d'œil) -------------------------------------------------
+
+    def _previewing(self) -> bool:
+        return self._quicklook is not None and self._quicklook.get_visible()
+
+    def _selected_result(self) -> Optional[SpotlightResult]:
+        row = self._results_list.get_selected_row()
+        idx = self._row_to_result_idx.get(row.get_index()) if row is not None else None
+        return self._current_results[idx] if idx is not None and idx < len(self._current_results) else None
+
+    def _preview_selected(self) -> bool:
+        """Montre l'élément sélectionné sans l'ouvrir. False si ce n'est pas un fichier."""
+        self._sync_results_with_entry()
+        res = self._selected_result()
+        if res is None or res.kind not in ("file", "path") or res.token != self._search_token:
+            return False
+        if self._quicklook is None:
+            self._quicklook = QuickLookWindow(parent=self, on_navigate=self._preview_step)
+            self._quicklook.connect("notify::visible", self._on_preview_visible)
+            self._quicklook.connect("notify::is-active", self._on_preview_active)
+        self._quicklook.preview_path(res.payload)
+        return True
+
+    def _preview_step(self, delta: int) -> None:
+        """Flèches dans l'aperçu : fichier suivant ou précédent, en sautant les autres résultats."""
+        for _ in self._current_results:
+            self._move_selection(delta)
+            res = self._selected_result()
+            if res is not None and res.kind in ("file", "path"):
+                self._quicklook.preview_path(res.payload, present=False)
+                return
+
+    def _on_preview_visible(self, win: Gtk.Window, _pspec: object) -> None:
+        if not win.get_visible() and self.get_visible():
+            self.present()
+            self._entry.grab_focus()
+            self._entry.set_position(-1)
+
+    def _on_preview_active(self, _win: Gtk.Window, _pspec: object) -> None:
+        def check() -> bool:
+            # Clic dans une autre application : tout refermer, comme Spotlight seul
+            if self._previewing() and not self._quicklook.is_active() and not self.is_active():
+                self.set_visible(False)
+                self._quicklook.close()
+            return False
+
+        GLib.timeout_add(250, check)
 
     def _cursor_at_end(self) -> bool:
         if self._entry.get_selection_bounds():
@@ -718,6 +789,16 @@ class SpotlightWindow(Gtk.ApplicationWindow):
                 )
             )
 
+        # Presse-papiers, devises et définitions : réponse seule, rien n'est envoyé à Google
+        copies = parse_clipboard_query(query)
+        if copies is not None and self._clipboard is not None and self._settings is not None:
+            self._render_results(self._clipboard_results(copies, token))
+            return
+        money, word = parse_money(query), parse_definition(query)
+        if money is not None or word is not None:
+            self._answer(query, token, money, word)
+            return
+
         # 4. Actions système (confirmation explicite)
         for label, desc, icon_name, cmd in _SYSTEM_ACTIONS:
             score = fuzzy_score(query, label)
@@ -798,6 +879,57 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             show(found[0])
         elif results:
             self._render_results(results)
+
+    @staticmethod
+    def _info(category: str, title: str, subtitle: str, token: int) -> SpotlightResult:
+        return SpotlightResult(kind="info", category=category, title=title, subtitle=subtitle, badge="",
+                               icon_name="dialog-information-symbolic", payload="", token=token)
+
+    def _clipboard_results(self, words: str, token: int) -> list[SpotlightResult]:
+        category = "Presse-papiers"
+        if not self._settings["clipboard_history"]:
+            return [self._info(category, "L'historique est désactivé", "À activer dans Réglages › Recherche", token)]
+        found = self._clipboard.search(words)
+        if not found:
+            hint = "Aucun texte copié ne correspond" if words else "Aucun texte copié depuis l'ouverture de Fila"
+            return [self._info(category, hint, "Copiez du texte dans n'importe quelle application", token)]
+        shown = [
+            SpotlightResult(kind="copy", category=category, title=one_line(text), subtitle="Entrée pour copier à nouveau",
+                            badge="Texte", icon_name="edit-paste-symbolic", payload=text, token=token)
+            for text in found[: MAX_RESULTS - 1]
+        ]
+        shown.append(SpotlightResult(
+            kind="clear-copies", category="Historique", title="Effacer l'historique", subtitle="Oublie tous les textes copiés",
+            badge="", icon_name="edit-clear-all-symbolic", payload="", token=token))
+        return shown
+
+    def _answer(self, query: str, token: int, money: Optional[MoneyQuery], word: Optional[str]) -> None:
+        """Taux de change ou définition, demandés dans un thread."""
+        category = "Conversions" if money is not None else "Définition"
+        self._render_results([self._info(category, "Recherche…", query, token), self._web_result(query, token)])
+
+        def work() -> list[SpotlightResult]:
+            if money is not None:
+                answer = convert_money_sync(money)
+                if answer is None:
+                    return [self._info(category, "Taux de change indisponible", "Vérifiez la connexion à Internet", token)]
+                return [SpotlightResult(kind="conv", category=category, title=f"= {answer[0]}", subtitle=f"{answer[1]}  •  Entrée pour copier",
+                                        badge="Devise", icon_name="accessories-calculator-symbolic", payload=answer[0], token=token)]
+            senses = define_sync(word)
+            if senses is None:
+                return [self._info(category, "Dictionnaire indisponible", "Vérifiez la connexion à Internet", token)]
+            if not senses:
+                return [self._info(category, f"Aucune définition pour « {word} »", "Vérifiez l'orthographe", token)]
+            return [SpotlightResult(kind="def", category=category, title=f"{word} — {part.lower()}", subtitle=sense, badge="Wiktionnaire",
+                                    icon_name="accessories-dictionary-symbolic", payload=word_url(word), token=token)
+                    for part, sense in senses]
+
+        def deliver(results: list[SpotlightResult]) -> bool:
+            if token == self._search_token:
+                self._render_results([*results, self._web_result(query, token)])
+            return False
+
+        threading.Thread(target=lambda: GLib.idle_add(deliver, work()), daemon=True).start()
 
     def _suggest(self, query: str, token: int, on_ready: Callable[[list[Suggestion]], object]) -> None:
         """Demande des suggestions à Google, sauf si le réglage est coupé."""
@@ -913,6 +1045,10 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             sub_lbl = Gtk.Label(label=res.subtitle, xalign=0)
             sub_lbl.add_css_class("spotlight-result-sub")
             sub_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            if res.kind == "def":
+                sub_lbl.set_wrap(True)
+                sub_lbl.set_lines(3)
+                sub_lbl.set_max_width_chars(60)
             text_box.append(title_lbl)
             text_box.append(sub_lbl)
             hbox.append(text_box)
@@ -921,6 +1057,11 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             badge_lbl.add_css_class("spotlight-badge")
             badge_lbl.set_valign(Gtk.Align.CENTER)
             hbox.append(badge_lbl)
+            if res.kind == "file" and res.badge == "Fichier":
+                eye = Gtk.Button(icon_name="view-reveal-symbolic", tooltip_text="Aperçu (Tab)", valign=Gtk.Align.CENTER, focus_on_click=False)
+                eye.add_css_class("flat")
+                eye.connect("clicked", lambda _b, r=lrow: (self._results_list.select_row(r), self._preview_selected()))
+                hbox.append(eye)
 
             lrow.set_child(hbox)
             self._results_list.append(lrow)
@@ -1072,7 +1213,13 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             return
         self._clear_error()
 
-        if res.kind in ("calc", "conv"):
+        if res.kind == "info":
+            return
+        if res.kind == "clear-copies":
+            self._clipboard.clear()
+            self._search_now(self._entry.get_text().strip(), self._new_search())
+            return
+        if res.kind in ("calc", "conv", "copy"):
             display = Gdk.Display.get_default()
             if display is not None:
                 display.get_clipboard().set(res.payload)
@@ -1098,7 +1245,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             if res.usage_key:
                 self._usage.record(res.usage_key)
             self._open_path(os.path.dirname(res.payload) if open_in_finder and not os.path.isdir(res.payload) else res.payload)
-        elif res.kind == "web":
+        elif res.kind in ("web", "def"):
             try:
                 Gio.AppInfo.launch_default_for_uri(res.payload, None)
                 self.set_visible(False)

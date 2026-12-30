@@ -33,6 +33,7 @@ import trash_store
 from app_icons import app_icon_image
 from app_settings import AppSettings
 from file_index import search_index
+from disk_usage_window import DiskUsageWindow
 from file_model import (
     KIND_ORDER,
     DirectoryMonitor,
@@ -237,6 +238,7 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
             "connect-server": self._prompt_network_connect, "google-drive": self._open_google_drive,
             "open-terminal": lambda: self._open_terminal(self._current_dir),
             "spotlight": lambda: self._on_toggle_spotlight() if self._on_toggle_spotlight else None,
+            "disk-usage": self._show_disk_usage,
             "settings": lambda: SettingsWindow(self, self._settings).present(),
         }
         for name, handler in actions.items():
@@ -1500,7 +1502,7 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         elif items:
             self._trash_paths([it.path for it in items])
 
-    def _trash_paths(self, paths: list[str]) -> None:
+    def _trash_paths(self, paths: list[str], on_done: Optional[Callable[[], None]] = None) -> None:
         def done(result: tuple[list[str], str]) -> None:
             trashed, err = result
             if trashed:
@@ -1508,6 +1510,8 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
             name = f"« {Path(trashed[0]).name} »" if len(trashed) == 1 else f"{len(trashed)} éléments"
             self._set_status(f"Erreur : {err}" if err else f"{name} dans la corbeille")
             self._refresh_current_view([])
+            if on_done is not None:
+                on_done()
 
         def work() -> tuple[list[str], str]:
             trashed: list[str] = []
@@ -1704,6 +1708,12 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
             self._refresh_current_view([new for _old, new in renamed])
 
         self._run_op("", lambda: file_extras.batch_rename_sync(pairs), done)
+
+    # -- Espace disque -----------------------------------------------------
+
+    def _show_disk_usage(self) -> None:
+        folder = self._current_dir if self._is_local_dir(self._current_dir) else str(Path.home())
+        DiskUsageWindow(self, folder, lambda path: self.open_location(os.path.dirname(path), [path]), self._trash_paths).present()
 
     # -- Ouvrir avec, terminal ---------------------------------------------
 

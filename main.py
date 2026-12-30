@@ -57,6 +57,7 @@ import theme
 from app_paths import migrate_config
 from app_settings import AppSettings
 from file_manager_service import FileManagerService, group_targets, resolve_target
+from clipboard_history import ClipboardHistory, watch_clipboard
 from finder_window import FinderWindow
 from spotlight_window import SpotlightWindow
 
@@ -128,6 +129,7 @@ class FilaApp(Gtk.Application):
         self._finder: Optional[FinderWindow] = None
         self._spotlight: Optional[SpotlightWindow] = None
         self._settings = AppSettings()
+        self._clipboard = ClipboardHistory()
         self._system_dark = False
         self._applying_theme = False
         self._resident = False
@@ -155,6 +157,9 @@ class FilaApp(Gtk.Application):
                 gtk_settings.connect(f"notify::{prop}", self._on_system_theme_changed)
         self._settings.connect(lambda key, _v: self._apply_theme() if key in ("appearance", "accent") else None)
         self._apply_theme()
+
+        watch_clipboard(self._clipboard.add, lambda: self._settings["clipboard_history"])
+        self._settings.connect(lambda key, on: self._clipboard.clear() if key == "clipboard_history" and not on else None)
 
     @staticmethod
     def _detect_dark(gtk_settings: Gtk.Settings) -> bool:
@@ -190,6 +195,7 @@ class FilaApp(Gtk.Application):
             self._spotlight = SpotlightWindow(
                 app=self,
                 settings=self._settings,
+                clipboard=self._clipboard,
                 on_open_folder=self._open_folder_in_finder,
                 on_quit=self.quit,
             )

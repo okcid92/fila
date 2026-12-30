@@ -102,7 +102,8 @@ def main_menu() -> Gio.Menu:
     bar.append_submenu("Aller", go)
 
     tools = Gio.Menu()
-    _section(tools, ("Spotlight", "win.spotlight", "<Control>space"), ("Ouvrir un terminal ici", "win.open-terminal", ""))
+    _section(tools, ("Spotlight", "win.spotlight", "<Control>space"), ("Ouvrir un terminal ici", "win.open-terminal", ""),
+             ("Espace disque et doublons…", "win.disk-usage", ""))
     _section(tools, ("Réglages…", "win.settings", "<Control>comma"))
     bar.append_submenu("Outils", tools)
     return bar

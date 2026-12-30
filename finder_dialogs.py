@@ -470,6 +470,10 @@ class SettingsWindow(MacDialog):
         web.set_tooltip_text("Le texte tapé dans Spotlight est envoyé à Google")
         web.connect("notify::active", lambda s, _p: settings.set("web_suggestions", s.get_active()))
         self._row(search, "Suggestions Google dans Spotlight", web)
+        copies = Gtk.Switch(active=settings["clipboard_history"], valign=Gtk.Align.CENTER)
+        copies.set_tooltip_text("Les textes copiés restent en mémoire jusqu'à la fermeture de Fila")
+        copies.connect("notify::active", lambda s, _p: settings.set("clipboard_history", s.get_active()))
+        self._row(search, "Historique du presse-papiers", copies)
         run_async(status_text, state.set_text)
 
     def _group(self) -> Gtk.Box:
