@@ -20,12 +20,18 @@ from typing import Callable, Optional
 import gi
 
 gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, GLib
 
 from file_model import FileItem
+from gdrive_rclone import drive_root_of
 
 MAX_SOURCE_BYTES = 60 * 1024 * 1024
+# Google Drive : une vignette télécharge le fichier entier. Dans les listes, seules les
+# petites images en ont une ; l'aperçu du fichier sélectionné (grande taille) reste complet.
+DRIVE_MAX_BYTES = 2 * 1024 * 1024
+PREVIEW_SIZE = 400
 CACHE_ENTRIES = 400
 WORKERS = 3
 
@@ -39,10 +45,12 @@ _order = itertools.count()
 _started = False
 
 
-def can_thumbnail(item: FileItem) -> bool:
+def can_thumbnail(item: FileItem, size: int = PREVIEW_SIZE) -> bool:
     if item.is_dir or "://" in item.path or item.size == 0:
         return False
     mime = item.mime_type
+    if size < PREVIEW_SIZE and drive_root_of(item.path):
+        return mime.startswith("image/") and item.size <= DRIVE_MAX_BYTES
     if mime.startswith("image/"):
         return item.size <= MAX_SOURCE_BYTES
     if mime == "application/pdf":
@@ -98,7 +106,7 @@ def _deliver(key: Key, texture: Optional[Gdk.Texture]) -> bool:
 def request(item: FileItem, size: int, callback: Callback) -> None:
     """Appelle `callback(texture | None)`, immédiatement si la vignette est en cache."""
     global _started
-    if not can_thumbnail(item):
+    if not can_thumbnail(item, size):
         callback(None)
         return
     key: Key = (item.path, item.mtime, size)

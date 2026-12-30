@@ -21,6 +21,7 @@ from gi.repository import Gio, GLib, GObject
 
 from app_paths import CONFIG_DIR
 from file_tags import TAG_ORDER, parse_tags, unescape_gio
+from gdrive_rclone import drive_root_of
 from gio_location import is_remote_location, join_location, to_gfile, to_uri
 
 ENUM_ATTRS = ",".join(
@@ -39,6 +40,15 @@ ENUM_ATTRS = ",".join(
         "unix::mode",
     ]
 )
+
+# Sur Google Drive, deviner le type d'après le contenu télécharge le début de chaque
+# fichier (plusieurs secondes par dossier) : le type vient alors du nom seul.
+DRIVE_ATTRS = ENUM_ATTRS.replace("standard::content-type,standard::icon", "standard::fast-content-type")
+
+
+def attributes_for(location: str) -> str:
+    return DRIVE_ATTRS if drive_root_of(location) else ENUM_ATTRS
+
 
 FAVORITES_PATH = CONFIG_DIR / "favorites.json"
 
@@ -125,8 +135,12 @@ def _info_to_file_item(parent_location: str, info: Gio.FileInfo, location: Optio
     mode = int(info.get_attribute_uint32("unix::mode")) if info.has_attribute("unix::mode") else (
         (stat.S_IFDIR | 0o755) if is_dir else (stat.S_IFREG | 0o644)
     )
-    mime_type = "inode/directory" if is_dir else (info.get_content_type() or "application/octet-stream")
-    icon = Gio.ThemedIcon.new(folder_icon_name(full_location)) if is_dir else info.get_icon()
+    ctype = info.get_attribute_string("standard::content-type") or info.get_attribute_string("standard::fast-content-type")
+    mime_type = "inode/directory" if is_dir else (ctype or "application/octet-stream")
+    if is_dir:
+        icon = Gio.ThemedIcon.new(folder_icon_name(full_location))
+    else:
+        icon = info.get_attribute_object("standard::icon") or Gio.content_type_get_icon(mime_type)
     raw_tags = info.get_attribute_as_string("xattr::xdg.tags")
     return FileItem(
         name=name,
@@ -150,7 +164,7 @@ def items_from_paths_sync(paths: list[str]) -> list[FileItem]:
     items: list[FileItem] = []
     for path in paths:
         try:
-            info = to_gfile(path).query_info(ENUM_ATTRS, Gio.FileQueryInfoFlags.NONE, None)
+            info = to_gfile(path).query_info(attributes_for(path), Gio.FileQueryInfoFlags.NONE, None)
         except GLib.Error:
             continue
         items.append(_info_to_file_item("", info, location=path))
@@ -331,7 +345,7 @@ def enumerate_directory_async(
         enumerator.next_files_async(batch_size, GLib.PRIORITY_DEFAULT, cancel, on_next_files)
 
     gfile.enumerate_children_async(
-        ENUM_ATTRS,
+        attributes_for(dir_path),
         Gio.FileQueryInfoFlags.NONE,
         GLib.PRIORITY_DEFAULT,
         cancel,

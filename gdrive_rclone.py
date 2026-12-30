@@ -176,8 +176,12 @@ def mount_remote_sync(remote: str) -> tuple[bool, str]:
                     "--daemon",
                     "--daemon-wait", f"{MOUNT_WAIT_S}s",
                     "--vfs-cache-mode", "writes",
-                    "--dir-cache-time", "30s",
+                    # L'arborescence reste en mémoire ; Drive signale les changements
+                    "--dir-cache-time", "24h",
+                    "--poll-interval", "30s",
                 ],
+                # Précharge les dossiers. Par variable, car les anciens rclone refusent l'option inconnue
+                env={**os.environ, "RCLONE_VFS_REFRESH": "true"},
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=err_file,

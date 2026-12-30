@@ -21,6 +21,8 @@ from gdrive_rclone import (
     mounted_drives,
     unmount_remote_sync,
 )
+from file_model import DRIVE_ATTRS, ENUM_ATTRS, FileItem, attributes_for
+from thumbnails import can_thumbnail
 from x11_window import compute_spotlight_geometry
 
 
@@ -109,3 +111,26 @@ def test_drive_root_and_mounted_drives(tmp_path: Path, monkeypatch) -> None:
     assert mounted_drives() == []  # dossier présent mais non monté
     monkeypatch.setattr(gdrive_rclone.os.path, "ismount", lambda p: p == root)
     assert mounted_drives() == [root]
+
+
+def test_drive_listing_never_reads_file_contents() -> None:
+    root = get_mountpoint("gdrive")
+    assert attributes_for(root) == attributes_for(root + "/Photos") == DRIVE_ATTRS
+    assert attributes_for(str(Path.home())) == ENUM_ATTRS
+    names = DRIVE_ATTRS.split(",")
+    assert "standard::fast-content-type" in names
+    assert "standard::content-type" not in names  # tous deux ouvrent chaque fichier
+    assert "standard::icon" not in names
+
+
+def test_drive_thumbnails_only_for_small_images_or_selected_file() -> None:
+    root = get_mountpoint("gdrive")
+
+    def item(folder: str, mime: str, size: int) -> FileItem:
+        return FileItem(name="f", path=folder + "/f", size=size, mime_type=mime)
+
+    assert can_thumbnail(item(root, "image/jpeg", 500_000), 128)
+    assert not can_thumbnail(item(root, "image/jpeg", 8_000_000), 128)
+    assert not can_thumbnail(item(root, "application/pdf", 1000), 128)
+    assert can_thumbnail(item(root, "image/jpeg", 8_000_000), 1200)
+    assert can_thumbnail(item("/tmp", "image/jpeg", 8_000_000), 128)
