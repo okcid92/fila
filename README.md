@@ -195,6 +195,12 @@ systemctl --user stop fila-indexer                     # arrêter jusqu'à la pr
 systemctl --user disable --now fila-indexer            # désactiver
 ```
 
+## Connecter Google Drive
+
+Cliquez sur **Google Drive** dans la barre latérale : tant qu'aucun compte n'est relié, Fila ouvre un guide en 7 étapes, avec des boutons vers les bonnes pages de Google, les commandes à copier et une aide en cas de problème. À la fin, **Vérifier et ouvrir mon Drive** affiche votre Drive dans le Finder.
+
+Il faut `rclone`, `fuse3` et votre propre client OAuth : le client partagé de rclone cesse de fonctionner en 2026. Vos identifiants restent dans la configuration de rclone (`rclone config file` indique où).
+
 ## Limites du Finder
 
 - Les tags demandent un système de fichiers avec attributs étendus (ext4, btrfs, xfs…). La liste d'un tag contient les éléments tagués ou déjà affichés par l'application.

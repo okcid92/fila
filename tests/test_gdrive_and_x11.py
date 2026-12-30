@@ -4,24 +4,46 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import gi
+
+gi.require_version("Pango", "1.0")
+from gi.repository import Pango
+
 import gdrive_rclone
 from gdrive_rclone import (
+    SETUP_GUIDE,
+    drive_root_of,
     get_mountpoint,
+    is_drive_root,
     is_fuse_available,
     is_mounted,
     mount_remote_sync,
-    setup_instructions,
+    mounted_drives,
     unmount_remote_sync,
 )
 from x11_window import compute_spotlight_geometry
 
 
-def test_gdrive_setup_instructions_have_no_secrets() -> None:
-    text = setup_instructions()
+def _guide_text() -> str:
+    return "\n".join(
+        "\n".join((step.title, step.intro, *step.points, step.note, *(a.value for a in step.actions))) for step in SETUP_GUIDE
+    )
+
+
+def test_gdrive_guide_has_no_secrets() -> None:
+    text = _guide_text()
     assert "rclone config" in text
-    assert "OAuth" in text
     assert "GOCSPX-" not in text
     assert "apps.googleusercontent.com" not in text
+
+
+def test_gdrive_guide_markup_and_actions_are_valid() -> None:
+    for step in SETUP_GUIDE:
+        for text in (step.intro, *step.points):
+            Pango.parse_markup(text, -1, "\0")
+        for action in step.actions:
+            assert action.kind in ("url", "copy", "terminal")
+            assert action.kind != "url" or action.value.startswith("https://")
 
 
 def test_spotlight_geometry_centered_upper_third() -> None:
@@ -73,3 +95,17 @@ def test_gdrive_mount_failure_reports_rclone_error(tmp_path: Path, monkeypatch) 
     assert ok is False
     assert "daemon timed out" in msg
     assert is_mounted("gdrive") is False
+
+
+def test_drive_root_and_mounted_drives(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(gdrive_rclone, "MOUNT_BASE", tmp_path / "mounts")
+    assert mounted_drives() == []  # dossier absent
+    root = get_mountpoint("gdrive")
+    Path(root).mkdir(parents=True)
+    assert is_drive_root(root)
+    assert not is_drive_root(root + "/Photos")
+    assert drive_root_of(root) == drive_root_of(root + "/Photos/2026") == root
+    assert drive_root_of(str(tmp_path)) == ""
+    assert mounted_drives() == []  # dossier présent mais non monté
+    monkeypatch.setattr(gdrive_rclone.os.path, "ismount", lambda p: p == root)
+    assert mounted_drives() == [root]

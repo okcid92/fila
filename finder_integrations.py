@@ -6,20 +6,20 @@ finder_integrations.py — Partie de FinderWindow consacrée à Git, aux serveur
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 from gi.repository import GLib, Gtk, Pango
 
-from finder_dialogs import MacDialog, ask_name, show_message
+from finder_dialogs import DriveGuideWindow, MacDialog, ask_name, show_message
 from gdrive_rclone import (
     RcloneStatus,
     get_mountpoint,
     is_mounted,
     list_drive_remotes_async,
     mount_remote_async,
-    setup_instructions,
     unmount_remote_async,
 )
 from gio_location import is_remote_location, is_virtual_location, normalize_location
@@ -241,27 +241,50 @@ class IntegrationsMixin:
         )
 
     def _open_google_drive(self) -> None:
-        self._set_status("Vérification de rclone / Google Drive…")
+        self._set_status("Recherche de Google Drive…")
 
         def on_remotes(status: RcloneStatus) -> None:
-            if not status.installed:
-                show_message(self, "Google Drive (rclone)", status.error or setup_instructions())
-                self._set_status(status.error or "rclone non installé.")
-                return
-            if not status.remotes:
-                show_message(self, "Google Drive (rclone)", setup_instructions())
-                self._set_status("Aucun remote Google Drive configuré.")
-                return
-            if status.offline:
-                self._set_status(f"Hors-ligne : {status.error}")
-                return
-            # Plusieurs remotes : proposer un choix simple
-            if len(status.remotes) == 1:
-                self._mount_gdrive_remote(status.remotes[0])
+            if status.remotes:
+                self._open_gdrive_remote(status.remotes)
+            elif status.offline:
+                self._set_status(status.error)
             else:
-                self._show_gdrive_remote_picker(status.remotes)
+                self._set_status(status.error or "Google Drive n'est pas encore configuré.")
+                self._show_gdrive_guide(status.error)
 
         list_drive_remotes_async(on_remotes)
+
+    def _open_gdrive_remote(self, remotes: list[str]) -> None:
+        if len(remotes) == 1:
+            self._mount_gdrive_remote(remotes[0])
+        else:
+            self._show_gdrive_remote_picker(remotes)
+
+    def _show_gdrive_guide(self, problem: str = "") -> None:
+        if self._gdrive_guide is not None:
+            self._gdrive_guide.present()
+            return
+
+        def check(report: Callable[[str], None]) -> None:
+            def on_remotes(status: RcloneStatus) -> None:
+                if self._gdrive_guide is not guide:  # fermé pendant la recherche
+                    return
+                if status.remotes:
+                    guide.close()
+                    self._open_gdrive_remote(status.remotes)
+                else:
+                    report(status.error or "Aucun Drive trouvé. Terminez l'étape « Configurer rclone », puis réessayez.")
+
+            list_drive_remotes_async(on_remotes)
+
+        def closed(_w: Gtk.Window) -> bool:
+            self._gdrive_guide = None
+            return False
+
+        guide = DriveGuideWindow(self, check, problem)
+        guide.connect("close-request", closed)
+        self._gdrive_guide = guide
+        guide.present()
 
     def _show_gdrive_remote_picker(self, remotes: list[str]) -> None:
         dialog = MacDialog(self, "Choisir un remote Google Drive", 340)
@@ -296,16 +319,15 @@ class IntegrationsMixin:
 
     def _mount_gdrive_remote(self, remote: str) -> None:
         if is_mounted(remote):
-            mp = get_mountpoint(remote)
-            self._add_gdrive_to_sidebar(remote, mp)
-            self._navigate_to(mp, push_history=True)
+            self._navigate_to(get_mountpoint(remote))
+            self._set_status("Google Drive est connecté.")
             return
-        self._set_status(f"Montage de Google Drive ({remote})…")
+        self._set_status("Connexion à Google Drive…")
 
         def on_mounted(mp: str) -> None:
-            self._add_gdrive_to_sidebar(remote, mp)
-            self._navigate_to(mp, push_history=True)
-            self._set_status(f"Google Drive ({remote}) monté sur {mp}")
+            self._rebuild_sidebar()  # l'entrée Google Drive reçoit son bouton d'éjection
+            self._navigate_to(mp)
+            self._set_status("Google Drive est connecté.")
 
         def on_error(msg: str) -> None:
             self._set_status(f"Erreur Drive : {msg}")
@@ -313,27 +335,20 @@ class IntegrationsMixin:
 
         mount_remote_async(remote, on_mounted, on_error)
 
-    def _add_gdrive_to_sidebar(self, remote: str, mountpoint: str) -> None:
-        """Ajoute le mountpoint Drive dans les favoris locaux (s'il n'y est pas déjà)."""
-        label = f"Drive : {remote}"
-        abs_mp = str(Path(mountpoint).resolve())
-        if self._favorites.add(abs_mp, label):
-            self._rebuild_sidebar()
+    def _eject_drives(self, mountpoints: list[str]) -> None:
+        self._set_status("Déconnexion de Google Drive…")
+        for mp in mountpoints:
+            self._eject_drive(mp)
 
-    def _eject_gdrive_remote(self, remote: str) -> None:
-        self._set_status(f"Démontage de Google Drive ({remote})…")
-        mp = get_mountpoint(remote)
-
+    def _eject_drive(self, mp: str) -> None:
         def on_ok() -> None:
-            # Retirer le mountpoint des favoris locaux
-            self._favorites.remove(mp)
             self._rebuild_sidebar()
-            self._set_status(f"Google Drive ({remote}) démonté.")
-            if self._current_dir == mp:
-                self._navigate_to(str(Path.home()), push_history=True)
+            if self._current_dir == mp or self._current_dir.startswith(mp + "/"):
+                self._navigate_to(str(Path.home()))
+            self._set_status("Google Drive déconnecté.")
 
         unmount_remote_async(
-            remote,
+            Path(mp).name,
             on_success=on_ok,
-            on_error=lambda msg: self._set_status(f"Erreur démontage Drive : {msg}"),
+            on_error=lambda msg: self._set_status(f"Erreur de déconnexion : {msg}"),
         )

@@ -81,7 +81,7 @@ from finder_views import (
     attach_drop_target,
     tag_dots,
 )
-from gdrive_rclone import MOUNT_BASE
+from gdrive_rclone import drive_root_of, is_drive_root, mounted_drives
 from gio_location import (
     RECENTS_LOCATION,
     TAG_PREFIX,
@@ -138,6 +138,7 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         self._settings = settings
         self._on_toggle_spotlight = on_toggle_spotlight
         self._quicklook: Optional[QuickLookWindow] = None
+        self._gdrive_guide: Optional[Gtk.Window] = None
 
         start = normalize_location(initial_path or str(Path.home()))
         self._tabs = [Tab(start, settings["view_mode"], [start])]
@@ -501,6 +502,9 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         return sidebar
 
     def _rebuild_sidebar(self) -> None:
+        focus = self.get_focus()
+        if focus is not None and focus.is_ancestor(self._sidebar_content):
+            self.set_focus(None)  # sinon GTK donne le focus à « Récents » et le sélectionne
         child = self._sidebar_content.get_first_child()
         while child is not None:
             self._sidebar_content.remove(child)
@@ -513,10 +517,10 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
             path = normalize_location(fav["path"])
             if path in self._sidebar_rows:
                 continue
-            eject = None
-            if os.path.dirname(path) == str(MOUNT_BASE):
-                eject = lambda p=path: self._eject_gdrive_remote(os.path.basename(p))
-            row = self._sidebar_row(favorites, fav["label"], fav.get("icon", "folder-symbolic"), path, eject)
+            if is_drive_root(path):  # ajouté par une ancienne version : le Drive est sous Emplacements
+                self._favorites.remove(path)
+                continue
+            row = self._sidebar_row(favorites, fav["label"], fav.get("icon", "folder-symbolic"), path)
             click = Gtk.GestureClick(button=3)
             click.connect("pressed", lambda _g, _n, x, y, w=row, p=path: self._show_favorite_menu(w, x, y, p))
             row.add_controller(click)
@@ -535,7 +539,13 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         for fav in self._favorites.remote_items:
             self._sidebar_row(places, fav["label"], "network-server-symbolic", fav["path"], lambda u=fav["path"]: self._disconnect_network(u))
         self._sidebar_row(places, "Corbeille", "user-trash-symbolic", normalize_location(trash_store.files_dir()))
-        self._sidebar_action(places, "Google Drive", "kms-cloud-symbolic", "google-drive", "Ouvrir Google Drive")
+        drives = mounted_drives()
+        drive_row = self._sidebar_action(places, "Google Drive", "kms-cloud-symbolic", "google-drive", "Ouvrir Google Drive",
+                                         (lambda: self._eject_drives(drives)) if drives else None)
+        for path in drives:
+            self._sidebar_rows[path] = (places, drive_row)
+        if len(drives) == 1:
+            attach_drop_target(drive_row, self._handle_drop, lambda: drives[0])
         self._sidebar_action(places, "Connexion au serveur…", "network-server-symbolic", "connect-server", "Se connecter à un serveur SSH ou SMB (Ctrl+K)")
 
         tags = self._sidebar_section("Tags")
@@ -572,14 +582,21 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         return row
 
     @staticmethod
-    def _sidebar_action(listbox: Gtk.ListBox, label: str, icon: str, action: str, tip: str) -> None:
+    def _sidebar_action(
+        listbox: Gtk.ListBox, label: str, icon: str, action: str, tip: str, eject: Optional[Callable[[], object]] = None,
+    ) -> Gtk.ListBoxRow:
         """Ligne qui lance une commande au lieu d'ouvrir un emplacement."""
         box = Gtk.Box(spacing=8)
         box.append(Gtk.Image(icon_name=icon, pixel_size=16))
         box.append(Gtk.Label(label=label, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+        if eject is not None:
+            btn = Gtk.Button(icon_name="media-eject-symbolic", tooltip_text="Déconnecter", valign=Gtk.Align.CENTER)
+            btn.connect("clicked", lambda _b: eject())
+            box.append(btn)
         row = Gtk.ListBoxRow(child=box, tooltip_text=tip)
         row.action = action
         listbox.append(row)
+        return row
 
     def _on_sidebar_row_activated(self, row: Gtk.ListBoxRow) -> None:
         action = getattr(row, "action", None)
@@ -713,7 +730,9 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
 
     @staticmethod
     def _title_of(location: str) -> str:
-        return "Corbeille" if location == normalize_location(trash_store.files_dir()) else location_title(location)
+        if location == normalize_location(trash_store.files_dir()):
+            return "Corbeille"
+        return "Google Drive" if is_drive_root(location) else location_title(location)
 
     @staticmethod
     def _is_local_dir(location: str) -> bool:
@@ -777,9 +796,9 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         while child is not None:
             self._breadcrumb_box.remove(child)
             child = self._breadcrumb_box.get_first_child()
-        if trash_store.is_in_trash(location):
-            root = normalize_location(trash_store.files_dir())
-            crumbs = [("Corbeille", root)]
+        root = normalize_location(trash_store.files_dir()) if trash_store.is_in_trash(location) else drive_root_of(location)
+        if root:
+            crumbs = [(self._title_of(root), root)]
             path = root
             for part in Path(location).relative_to(root).parts:
                 path = os.path.join(path, part)

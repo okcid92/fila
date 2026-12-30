@@ -22,9 +22,10 @@ from app_settings import AppSettings
 from file_extras import access_of, compute_batch_names, folder_size_sync, mode_with_access
 from file_model import FileItem, kind_label
 from file_index import status_text
-from file_ops import format_mtime, format_size, run_async, split_filename_stem_suffix
+from file_ops import format_mtime, format_size, run_async, run_command_in_terminal, split_filename_stem_suffix
 from file_tags import TAG_CSS, TAGS
 from finder_views import ThumbImage
+from gdrive_rclone import SETUP_GUIDE, GuideAction, GuideStep
 from theme import ACCENTS
 
 CONTROLS_LAYOUT = "close,minimize,maximize:"
@@ -284,6 +285,95 @@ def tag_button(tag: str, active: bool) -> Gtk.Button:
 # ---------------------------------------------------------------------------
 # Renommage par lot
 # ---------------------------------------------------------------------------
+
+class DriveGuideWindow(MacDialog):
+    """Guide de connexion à Google Drive, une étape par page.
+
+    `on_check(report)` relance la détection du Drive ; `report` affiche un problème dans le guide.
+    """
+
+    def __init__(self, parent: Gtk.Window, on_check: Callable[[Callable[[str], None]], object], problem: str = "") -> None:
+        super().__init__(parent, "Connecter Google Drive", 580, modal=False)
+        self._on_check = on_check
+        self._index = 0
+        self._progress = Gtk.Label(xalign=0)
+        self._progress.add_css_class("meta-dim")
+        self.body.append(self._progress)
+        self._pages = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT, transition_duration=180)
+        for i, step in enumerate(SETUP_GUIDE):
+            self._pages.add_named(self._page(step), str(i))
+        self.body.append(self._pages)
+        self._status = Gtk.Label(xalign=0, wrap=True, max_width_chars=70)
+        self._status.add_css_class("guide-status")
+        self.body.append(self._status)
+        self._back = push_button("Précédent", lambda: self._go(-1))
+        self._check = push_button("Vérifier et ouvrir mon Drive", self._run_check)
+        self._next = push_button("Suivant", lambda: self._go(1), "suggested-action")
+        self.add_buttons(self._check, self._back, self._next)
+        self._go(0)
+        self._report(problem)
+
+    def _page(self, step: GuideStep) -> Gtk.Widget:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        title = Gtk.Label(label=step.title, xalign=0)
+        title.add_css_class("guide-title")
+        page.append(title)
+        page.append(Gtk.Label(label=step.intro, use_markup=True, wrap=True, xalign=0, max_width_chars=70))
+        for n, text in enumerate(step.points, 1):
+            row = Gtk.Box(spacing=10)
+            number = Gtk.Label(label=str(n), valign=Gtk.Align.START)
+            number.add_css_class("guide-number")
+            row.append(number)
+            row.append(Gtk.Label(label=text, use_markup=True, wrap=True, xalign=0, hexpand=True, max_width_chars=66))
+            page.append(row)
+        if step.actions:
+            buttons = Gtk.Box(spacing=8, margin_top=4)
+            for action in step.actions:
+                buttons.append(push_button(action.label, lambda a=action: self._run_action(a)))
+            page.append(buttons)
+        if step.note:
+            note = Gtk.Label(label=step.note, wrap=True, xalign=0, max_width_chars=74)
+            note.add_css_class("meta-dim")
+            page.append(note)
+        return page
+
+    def _go(self, delta: int) -> None:
+        last = len(SETUP_GUIDE) - 1
+        self._index = max(0, min(last, self._index + delta))
+        self._pages.set_visible_child_name(str(self._index))
+        self._progress.set_text(f"Étape {self._index + 1} sur {last}" if self._index < last else "Aide")
+        self._back.set_sensitive(self._index > 0)
+        self._next.set_visible(self._index < last)
+        final = self._index >= last - 1
+        self._next.set_label("Un problème ?" if final else "Suivant")
+        for btn, primary in ((self._check, final), (self._next, not final)):
+            (btn.add_css_class if primary else btn.remove_css_class)("suggested-action")
+        self._report("")
+
+    def _report(self, message: str) -> None:
+        self._status.set_text(message)
+        self._status.set_visible(bool(message))
+        self._check.set_sensitive(True)
+
+    def _run_action(self, action: GuideAction) -> None:
+        if action.kind == "copy":
+            self.get_clipboard().set(action.value)
+            self._report(f"Copié : {action.value}")
+        elif action.kind == "terminal":
+            ok, err = run_command_in_terminal(action.value)
+            self._report("" if ok else err)
+        else:
+            try:
+                Gio.AppInfo.launch_default_for_uri(action.value, None)
+                self._report("")
+            except GLib.Error:
+                self._report(f"Impossible d'ouvrir le navigateur. Adresse : {action.value}")
+
+    def _run_check(self) -> None:
+        self._report("Recherche de votre Drive…")
+        self._check.set_sensitive(False)
+        self._on_check(self._report)
+
 
 class BatchRenameDialog(MacDialog):
     MODES = (("replace", "Remplacer le texte"), ("add", "Ajouter du texte"), ("format", "Format : nom et numéro"))
