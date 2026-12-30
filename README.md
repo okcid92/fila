@@ -45,9 +45,14 @@ chmod +x setup.sh main.py
 ```
 
 Paquets Debian/Kali installés par `setup.sh` :
+
 - `python3`, `python3-gi`, `gir1.2-gtk-4.0`, `python3-send2trash`
 - `poppler-utils` (optionnel, pour l'aperçu PDF dans Quick Look)
 - `python3-pytest` (pour lancer la suite de tests)
+- `git` (bouton branche + bascule `git switch` dans la barre d'état)
+- `gvfs-backends`, `gvfs-fuse` (montages `sftp://` / `smb://` et accès shell)
+- `rclone`, `fuse3` (montage Google Drive avec client ID OAuth personnel)
+- `python3-xlib` (centrage de Spotlight dans le tiers supérieur sous X11)
 
 ---
 
@@ -77,26 +82,28 @@ python3 main.py --quit
 ## Raccourcis clavier
 
 ### Finder & Quick Look
-| Raccourci | Action |
-|---|---|
-| `Espace` | Ouvrir / fermer **Quick Look** |
-| `↑` / `↓` | Naviguer (Quick Look suit la sélection si ouvert) |
-| `←` / `→` | Changer de colonne (vue Miller) |
-| `Alt+←` / `Alt+→` | Historique Précédent / Suivant |
-| `Retour arrière` | Dossier parent |
-| `Ctrl+L` | Barre de chemin éditable |
-| `Ctrl+H` | Afficher / masquer les fichiers cachés |
-| `Ctrl+F` | Filtrer le dossier actif |
-| `Ctrl+Z` | Annuler la dernière action (renommage, création, déplacement) |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copier / Couper / Coller |
-| `Ctrl+Shift+N` | Nouveau dossier |
-| `F2` | Renommer |
-| `Suppr` | Mettre à la corbeille |
-| `F5` | Actualiser |
-| `Ctrl+Espace` | Basculer Spotlight |
-| `Ctrl+Q` | Quitter l'application |
+
+| Raccourci                      | Action                                                        |
+| ------------------------------ | ------------------------------------------------------------- |
+| `Espace`                       | Ouvrir / fermer **Quick Look**                                |
+| `↑` / `↓`                      | Naviguer (Quick Look suit la sélection si ouvert)             |
+| `←` / `→`                      | Changer de colonne (vue Miller)                               |
+| `Alt+←` / `Alt+→`              | Historique Précédent / Suivant                                |
+| `Retour arrière`               | Dossier parent                                                |
+| `Ctrl+L`                       | Barre de chemin éditable                                      |
+| `Ctrl+H`                       | Afficher / masquer les fichiers cachés                        |
+| `Ctrl+F`                       | Filtrer le dossier actif                                      |
+| `Ctrl+Z`                       | Annuler la dernière action (renommage, création, déplacement) |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copier / Couper / Coller                                      |
+| `Ctrl+Shift+N`                 | Nouveau dossier                                               |
+| `F2`                           | Renommer                                                      |
+| `Suppr`                        | Mettre à la corbeille                                         |
+| `F5`                           | Actualiser                                                    |
+| `Ctrl+Espace`                  | Basculer Spotlight                                            |
+| `Ctrl+Q`                       | Quitter l'application                                         |
 
 ### Raccourci global Xfce (`Ctrl+Espace`) pour Spotlight
+
 1. **Paramètres** → **Clavier** → **Raccourcis d'applications** → **Ajouter**.
 2. Commande :
    ```bash
@@ -109,7 +116,7 @@ python3 main.py --quit
 ## Limites connues GTK4 / X11 / Xfce (transparence & position Spotlight)
 
 - **Positionnement exact** : GTK4 a supprimé `gtk_window_move()` (utilisé par GTK3). Le placement centré dans le tiers supérieur est donc délégué au gestionnaire de fenêtres (**Xfwm4**). Vous pouvez l'ajuster via **Paramètres** → **Peaufinage des fenêtres** → onglet **Placement** (ou une règle `wmctrl`/`devilspie2` ciblant le titre `Spotlight`).
-- **Transparence & ombres** : les coins arrondis et l'ombre portée CSS de Spotlight nécessitent que le compositeur Xfwm4 soit activé (**Paramètres** → **Peaufinage des fenêtres** → onglet **Compositeur** → *Activer le compositeur d'affichage*). Sans compositeur, le fond autour des coins arrondis peut apparaître opaque.
+- **Transparence & ombres** : les coins arrondis et l'ombre portée CSS de Spotlight nécessitent que le compositeur Xfwm4 soit activé (**Paramètres** → **Peaufinage des fenêtres** → onglet **Compositeur** → _Activer le compositeur d'affichage_). Sans compositeur, le fond autour des coins arrondis peut apparaître opaque.
 - **Keep-above** : GTK4 ne fournit plus `set_keep_above()` en API portable ; le raccourci `Ctrl+Espace` appelle `present()` pour ramener Spotlight au premier plan.
 
 ---

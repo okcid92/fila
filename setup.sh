@@ -8,7 +8,8 @@ echo "=== Installation des dépendances pour Kali macOS Suite ==="
 
 if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update
-    sudo apt-get install -y python3 python3-gi gir1.2-gtk-4.0 python3-send2trash python3-pytest poppler-utils
+    sudo apt-get install -y python3 python3-gi gir1.2-gtk-4.0 python3-send2trash python3-pytest poppler-utils \
+        git gvfs-backends gvfs-fuse rclone fuse3 python3-xlib
 else
     echo "apt-get introuvable. Installation de Send2Trash via pip..."
     python3 -m pip install --user -r "${SCRIPT_DIR}/requirements.txt"

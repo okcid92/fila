@@ -45,7 +45,7 @@ Section: utils
 Priority: optional
 Architecture: all
 Depends: python3, python3-gi, gir1.2-gtk-4.0
-Recommends: python3-send2trash, poppler-utils, git, gvfs-backends, rclone, python3-xlib
+Recommends: python3-send2trash, poppler-utils, git, gvfs-backends, gvfs-fuse, rclone, fuse3, python3-xlib
 Maintainer: Dicko Alou <noreply@users.noreply.github.com>
 Description: Finder et Spotlight facon macOS pour Kali Linux
 CTL
