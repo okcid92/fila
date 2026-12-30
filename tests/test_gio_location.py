@@ -57,3 +57,13 @@ def test_normalize_location_preserves_remote_uris() -> None:
     assert normalize_location("sftp://user@host/home/docs/") == "sftp://user@host/home/docs"
     assert normalize_location("smb://server/share") == "smb://server/share"
     assert normalize_location("/tmp/./") == "/tmp"
+
+
+def test_virtual_locations_are_left_untouched() -> None:
+    from gio_location import is_virtual_location, location_title
+
+    assert is_virtual_location("tag://Rouge") and not is_virtual_location("sftp://h/a")
+    assert normalize_location("tag://Rouge") == "tag://Rouge"
+    assert split_breadcrumbs("recents://") == [("Récents", "recents://")]
+    assert parent_location("tag://Rouge") == "tag://Rouge"
+    assert location_title("sftp://u@h/dossier/sous") == "sous"

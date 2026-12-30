@@ -70,6 +70,57 @@ def fuzzy_score(query: str, text: str) -> int:
     return max(1, score - min(len(t) - len(q), 80))
 
 
+def display_text(text: str) -> str:
+    """Rend un nom de fichier affichable, même s'il n'est pas de l'UTF-8 valide.
+
+    Python représente les octets invalides par des caractères de substitution
+    que GTK refuse : ils sont remplacés par « \ufffd ».
+    """
+    return os.fsencode(text).decode("utf-8", errors="replace")
+
+
+def display_path(path: str, home: Optional[str] = None) -> str:
+    """Chemin affichable, abrégé par `~` seulement dans le dossier personnel."""
+    base = (home or str(Path.home())).rstrip(os.sep)
+    if base and (path == base or path.startswith(base + os.sep)):
+        path = "~" + path[len(base):]
+    return display_text(path)
+
+
+@dataclass
+class FolderEntry:
+    name: str
+    path: str
+    is_dir: bool
+
+
+def list_folder_sync(path: str) -> tuple[list[FolderEntry], str]:
+    """Liste les éléments visibles d'un dossier (dossiers d'abord) : (éléments, erreur).
+
+    Les liens vers un dossier comptent comme des dossiers ; un lien illisible
+    ou en boucle est traité comme un fichier.
+    """
+    entries: list[FolderEntry] = []
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    is_dir = False
+                entries.append(FolderEntry(entry.name, entry.path, is_dir))
+    except PermissionError:
+        return [], "Permission refusée"
+    except FileNotFoundError:
+        return [], "Dossier introuvable"
+    except OSError as exc:
+        return [], f"Lecture impossible : {exc.strerror or exc}"
+    entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
+    return entries, ""
+
+
 class UsageStore:
     """Persiste la fréquence et la récence d'utilisation des résultats Spotlight."""
 

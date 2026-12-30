@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from file_model import FavoritesStore
+from file_model import FavoritesStore, FileItem, arrange_items
 
 
 def test_legacy_json_is_migrated_with_kind(tmp_path: Path) -> None:
@@ -43,3 +43,26 @@ def test_remote_favorites_are_isolated_and_persisted(tmp_path: Path) -> None:
     assert [it["path"] for it in reloaded.remote_items] == ["smb://serveur/partage"]
     assert reloaded.remote_items[0]["label"] == "NAS"
     assert reloaded.local_items  # les favoris par défaut existent toujours
+
+
+def _item(name: str, **kw: object) -> FileItem:
+    return FileItem(name=name, path=f"/x/{name}", **kw)
+
+
+def test_arrange_sorts_naturally_and_groups() -> None:
+    now = 1_800_000_000.0
+    items = [
+        _item("Photo 10.png", mime_type="image/png", size=5, mtime=now - 40 * 86400),
+        _item("Photo 2.png", mime_type="image/png", size=9, mtime=now),
+        _item("zeta", is_dir=True, mtime=now),
+        _item("note.txt", mime_type="text/plain", size=1, mtime=now, tags=["Vert"]),
+    ]
+    names = lambda **kw: [it.name for it in arrange_items(items, now=now, **kw)]
+    assert names() == ["zeta", "note.txt", "Photo 2.png", "Photo 10.png"]
+    assert names(folders_first=False) == ["note.txt", "Photo 2.png", "Photo 10.png", "zeta"]
+    assert names(descending=True, folders_first=False)[0] == "zeta"
+    assert names(sort_by="size")[1:] == ["Photo 2.png", "Photo 10.png", "note.txt"]
+    assert names(sort_by="tags", folders_first=False)[0] == "note.txt"
+    grouped = arrange_items(items, group_by="mtime", now=now)
+    assert grouped[0].group == "Aujourd'hui"
+    assert (grouped[-1].name, grouped[-1].group) == ("Photo 10.png", "12 derniers mois")

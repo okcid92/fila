@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,8 +37,8 @@ class RcloneStatus:
     error: str = ""
 
 
-# Suivi des montages actifs : remote -> (mountpoint, Popen)
-_active_mounts: dict[str, tuple[str, subprocess.Popen]] = {}  # type: ignore[type-arg]
+# Attente maximale du montage. Au-delà, rclone arrête lui-même son démon (--daemon-wait).
+MOUNT_WAIT_S = 20
 
 
 def is_rclone_installed() -> bool:
@@ -119,19 +120,16 @@ def get_mountpoint(remote: str) -> str:
 
 
 def is_mounted(remote: str) -> bool:
-    """True si le remote est actuellement monté (processus rclone actif + dossier non vide)."""
-    if remote not in _active_mounts:
-        return False
-    mp, proc = _active_mounts[remote]
-    if proc.poll() is not None:
-        # Le processus s'est terminé
-        del _active_mounts[remote]
-        return False
-    return os.path.ismount(mp)
+    """True si le remote est actuellement monté.
+
+    Seul le point de montage fait foi : avec `--daemon`, le processus rclone
+    lancé se termine dès que le montage est prêt.
+    """
+    return os.path.ismount(get_mountpoint(remote))
 
 
 def mount_remote_sync(remote: str) -> tuple[bool, str]:
-    """Monte remote: sur son point de montage FUSE (bloquant jusqu'au signal VFS ready)."""
+    """Monte remote: sur son point de montage FUSE (bloquant jusqu'à ce qu'il soit prêt)."""
     if is_mounted(remote):
         return True, get_mountpoint(remote)
     if not is_rclone_installed():
@@ -145,30 +143,33 @@ def mount_remote_sync(remote: str) -> tuple[bool, str]:
     except Exception as exc:
         return False, f"Impossible de créer le point de montage : {exc}"
 
+    # stderr va dans un fichier : un tube hérité par le démon bloquerait la lecture
     try:
-        proc = subprocess.Popen(
-            [
-                "rclone", "mount",
-                f"{remote}:",
-                mp,
-                "--daemon",
-                "--vfs-cache-mode", "writes",
-                "--dir-cache-time", "30s",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-        # Attendre que le montage soit effectif (max 8 s)
-        import time
-        for _ in range(40):
-            time.sleep(0.2)
-            if os.path.ismount(mp):
-                _active_mounts[remote] = (mp, proc)
+        with tempfile.TemporaryFile() as err_file:
+            proc = subprocess.run(
+                [
+                    "rclone", "mount",
+                    f"{remote}:",
+                    mp,
+                    "--daemon",
+                    "--daemon-wait", f"{MOUNT_WAIT_S}s",
+                    "--vfs-cache-mode", "writes",
+                    "--dir-cache-time", "30s",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_file,
+                start_new_session=True,
+                timeout=MOUNT_WAIT_S + 10,
+            )
+            if proc.returncode == 0 and os.path.ismount(mp):
                 return True, mp
-            if proc.poll() is not None:
-                stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-                return False, f"rclone mount a échoué : {stderr.strip() or 'erreur inconnue'}"
+            err_file.seek(0)
+            stderr = err_file.read().decode("utf-8", errors="replace").strip()
+        unmount_remote_sync(remote)
+        return False, f"rclone mount a échoué : {stderr or 'erreur inconnue'}"
+    except subprocess.TimeoutExpired:
+        unmount_remote_sync(remote)
         return False, "Délai dépassé lors du montage Google Drive."
     except Exception as exc:
         return False, f"Erreur de montage : {exc}"
@@ -181,12 +182,6 @@ def unmount_remote_sync(remote: str) -> tuple[bool, str]:
     if fusermount:
         try:
             subprocess.run([fusermount, "-u", mp], capture_output=True, timeout=6.0)
-        except Exception:
-            pass
-    if remote in _active_mounts:
-        _, proc = _active_mounts.pop(remote)
-        try:
-            proc.terminate()
         except Exception:
             pass
     if os.path.ismount(mp):

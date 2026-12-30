@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -17,6 +19,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gio, GLib, GObject
 
+from file_tags import TAG_ORDER, parse_tags, unescape_gio
 from gio_location import is_remote_location, join_location, to_gfile, to_uri
 
 ENUM_ATTRS = ",".join(
@@ -30,6 +33,8 @@ ENUM_ATTRS = ",".join(
         "standard::content-type",
         "standard::icon",
         "time::modified",
+        "time::created",
+        "xattr::xdg.tags",
         "unix::mode",
     ]
 )
@@ -57,8 +62,15 @@ class FileItem(GObject.Object):
         icon: Optional[Gio.Icon] = None,
         error: Optional[str] = None,
         uri: Optional[str] = None,
+        created: float = 0.0,
+        tags: Optional[list[str]] = None,
     ) -> None:
         super().__init__()
+        self.created = created
+        self.tags = tags or []
+        # Groupe d'affichage, renseigné par arrange_items()
+        self.group = ""
+        self.group_rank = 0
         self.name = name
         self.path = path
         self.uri = uri or to_uri(path)
@@ -79,9 +91,31 @@ class FileItem(GObject.Object):
         return Gio.File.new_for_uri(self.uri)
 
 
-def _info_to_file_item(parent_location: str, info: Gio.FileInfo) -> FileItem:
+# Icônes de dossier façon macOS fournies par l'application (dossier `icons/`)
+_FOLDER_ICONS: dict[str, str] = {}
+
+
+def folder_icon_name(path: str) -> str:
+    """Icône de dossier adaptée aux dossiers utilisateur (Documents, Images…)."""
+    if not _FOLDER_ICONS:
+        _FOLDER_ICONS[str(Path.home())] = "kms-folder-home"
+        for enum, name in (
+            (GLib.UserDirectory.DIRECTORY_DESKTOP, "desktop"),
+            (GLib.UserDirectory.DIRECTORY_DOCUMENTS, "documents"),
+            (GLib.UserDirectory.DIRECTORY_DOWNLOAD, "downloads"),
+            (GLib.UserDirectory.DIRECTORY_MUSIC, "music"),
+            (GLib.UserDirectory.DIRECTORY_PICTURES, "pictures"),
+            (GLib.UserDirectory.DIRECTORY_VIDEOS, "videos"),
+        ):
+            special = GLib.get_user_special_dir(enum)
+            if special:
+                _FOLDER_ICONS.setdefault(special, f"kms-folder-{name}")
+    return _FOLDER_ICONS.get(path, "kms-folder")
+
+
+def _info_to_file_item(parent_location: str, info: Gio.FileInfo, location: Optional[str] = None) -> FileItem:
     name = info.get_name() or info.get_display_name() or ""
-    full_location = join_location(parent_location, name)
+    full_location = location or join_location(parent_location, name)
     ftype = info.get_file_type()
     is_dir = ftype == Gio.FileType.DIRECTORY
     is_symlink = bool(info.get_is_symlink())
@@ -92,7 +126,8 @@ def _info_to_file_item(parent_location: str, info: Gio.FileInfo) -> FileItem:
         (stat.S_IFDIR | 0o755) if is_dir else (stat.S_IFREG | 0o644)
     )
     mime_type = "inode/directory" if is_dir else (info.get_content_type() or "application/octet-stream")
-    icon = info.get_icon()
+    icon = Gio.ThemedIcon.new(folder_icon_name(full_location)) if is_dir else info.get_icon()
+    raw_tags = info.get_attribute_as_string("xattr::xdg.tags")
     return FileItem(
         name=name,
         path=full_location,
@@ -105,7 +140,128 @@ def _info_to_file_item(parent_location: str, info: Gio.FileInfo) -> FileItem:
         mode=mode,
         mime_type=mime_type,
         icon=icon,
+        created=float(info.get_attribute_uint64("time::created")),
+        tags=parse_tags(unescape_gio(raw_tags)) if raw_tags else [],
     )
+
+
+def items_from_paths_sync(paths: list[str]) -> list[FileItem]:
+    """Construit les éléments de chemins épars (recherche, récents, tags)."""
+    items: list[FileItem] = []
+    for path in paths:
+        try:
+            info = to_gfile(path).query_info(ENUM_ATTRS, Gio.FileQueryInfoFlags.NONE, None)
+        except GLib.Error:
+            continue
+        items.append(_info_to_file_item("", info, location=path))
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Type, tri et groupement
+# ---------------------------------------------------------------------------
+
+_KIND_BY_MIME = {
+    "application/pdf": "Document PDF",
+    "text/plain": "Texte brut",
+    "text/csv": "Feuille CSV",
+    "application/x-shellscript": "Script shell",
+}
+_ARCHIVE_HINTS = ("zip", "tar", "compressed", "7z", "rar", "gzip", "bzip", "xz")
+
+
+def kind_of(item: FileItem) -> str:
+    """Catégorie large : sert au groupement et au filtre de recherche."""
+    mime = item.mime_type
+    if item.is_dir:
+        return "Dossiers"
+    if mime.startswith("image/"):
+        return "Images"
+    if mime.startswith("audio/"):
+        return "Musique"
+    if mime.startswith("video/"):
+        return "Vidéos"
+    if mime == "application/pdf":
+        return "Documents PDF"
+    if any(h in mime for h in _ARCHIVE_HINTS):
+        return "Archives"
+    if mime.startswith("text/") or any(h in mime for h in ("document", "msword", "sheet", "presentation", "json", "xml")):
+        return "Documents"
+    return "Autres"
+
+
+def kind_label(item: FileItem) -> str:
+    """Type lisible d'un élément précis (colonne « Type », fenêtre d'infos)."""
+    if item.is_dir:
+        return "Dossier"
+    return _KIND_BY_MIME.get(item.mime_type) or Gio.content_type_get_description(item.mime_type)
+
+
+KIND_ORDER = ("Dossiers", "Documents", "Documents PDF", "Images", "Musique", "Vidéos", "Archives", "Autres")
+_DATE_GROUPS = ((1, "Aujourd'hui"), (2, "Hier"), (7, "7 derniers jours"), (30, "30 derniers jours"), (365, "12 derniers mois"))
+_SIZE_GROUPS = ((1024**3, "Plus de 1 Go"), (100 * 1024**2, "100 Mo à 1 Go"), (1024**2, "1 à 100 Mo"), (0, "Moins de 1 Mo"))
+
+
+def _group_of(item: FileItem, group_by: str, today_end: float) -> tuple[int, str]:
+    if group_by == "kind":
+        kind = kind_of(item)
+        return KIND_ORDER.index(kind), kind
+    if group_by == "mtime":
+        days = (today_end - item.mtime) / 86400
+        for rank, (limit, label) in enumerate(_DATE_GROUPS):
+            if days <= limit:
+                return rank, label
+        return len(_DATE_GROUPS), "Plus ancien"
+    if group_by == "size":
+        if item.is_dir:
+            return len(_SIZE_GROUPS), "Dossiers"
+        for rank, (limit, label) in enumerate(_SIZE_GROUPS):
+            if item.size >= limit:
+                return rank, label
+    if group_by == "tags":
+        if not item.tags:
+            return 10_000, "Sans tag"
+        return TAG_ORDER.get(item.tags[0], 1000), item.tags[0]
+    return 0, ""
+
+
+def natural_key(name: str) -> list[tuple[int, int, str]]:
+    """Clé de tri naturelle : « Photo 2 » avant « Photo 10 »."""
+    return [(0, int(p), "") if p.isdecimal() else (1, 0, p) for p in re.split(r"(\d+)", name.casefold()) if p]
+
+
+def arrange_items(
+    items: list[FileItem],
+    sort_by: str = "name",
+    descending: bool = False,
+    folders_first: bool = True,
+    group_by: str = "none",
+    now: Optional[float] = None,
+) -> list[FileItem]:
+    """Trie et groupe les éléments, et renseigne `item.group`."""
+    keys: dict[str, Callable[[FileItem], object]] = {
+        "name": lambda it: 0,
+        "kind": lambda it: kind_label(it).casefold(),
+        "mtime": lambda it: -it.mtime,
+        "created": lambda it: -it.created,
+        "size": lambda it: -it.size,
+        "tags": lambda it: TAG_ORDER.get(it.tags[0], 1000) if it.tags else 10_000,
+    }
+    out = sorted(items, key=lambda it: natural_key(it.name))
+    if sort_by == "name":
+        out.sort(key=lambda it: natural_key(it.name), reverse=descending)
+    else:
+        out.sort(key=keys[sort_by], reverse=descending)  # type: ignore[arg-type]
+    if folders_first:
+        out.sort(key=lambda it: not it.is_dir)
+    lt = time.localtime(now if now is not None else time.time())
+    today_end = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + 1, 0, 0, 0, 0, 0, -1))
+    ranks = {id(it): _group_of(it, group_by, today_end) for it in out}
+    for it in out:
+        it.group_rank, it.group = ranks[id(it)]
+    if group_by != "none":
+        out.sort(key=lambda it: ranks[id(it)])
+    return out
 
 
 def enumerate_directory_async(
@@ -238,10 +394,11 @@ class DirectoryMonitor:
 class UndoEntry:
     """Opération annulable via Ctrl+Z."""
 
-    kind: str  # "rename" | "move" | "mkdir"
+    kind: str  # "rename" | "move" | "create" | "trash" | "batch-rename"
     src: str
     dst: str
     label: str
+    pairs: list[tuple[str, str]] = field(default_factory=list)  # lots : (ancien, nouveau)
 
 
 class UndoStack:
@@ -283,7 +440,8 @@ def default_favorites() -> list[dict[str, str]]:
         {"kind": "local", "label": "Documents", "icon": "folder-documents-symbolic", "path": xdg_or_fallback(GLib.UserDirectory.DIRECTORY_DOCUMENTS, "Documents")},
         {"kind": "local", "label": "Téléchargements", "icon": "folder-download-symbolic", "path": xdg_or_fallback(GLib.UserDirectory.DIRECTORY_DOWNLOAD, "Downloads")},
         {"kind": "local", "label": "Images", "icon": "folder-pictures-symbolic", "path": xdg_or_fallback(GLib.UserDirectory.DIRECTORY_PICTURES, "Pictures")},
-        {"kind": "local", "label": "Système /", "icon": "drive-harddisk-symbolic", "path": "/"},
+        {"kind": "local", "label": "Musique", "icon": "folder-music-symbolic", "path": xdg_or_fallback(GLib.UserDirectory.DIRECTORY_MUSIC, "Music")},
+        {"kind": "local", "label": "Vidéos", "icon": "folder-videos-symbolic", "path": xdg_or_fallback(GLib.UserDirectory.DIRECTORY_VIDEOS, "Videos")},
     ]
 
 

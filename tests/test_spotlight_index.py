@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
-from spotlight_index import FileIndex, UsageStore, convert_units, fuzzy_score
+from spotlight_index import (
+    FileIndex,
+    UsageStore,
+    convert_units,
+    display_path,
+    display_text,
+    fuzzy_score,
+    list_folder_sync,
+)
 
 
 def test_fuzzy_score_ranking() -> None:
@@ -60,3 +69,32 @@ def test_convert_units() -> None:
     assert convert_units("2 h in min") == "120 min"
     assert convert_units("10 km en kg") is None
     assert convert_units("bonjour") is None
+
+
+def test_list_folder_skips_hidden_and_survives_bad_links(tmp_path: Path) -> None:
+    for i in range(10):
+        (tmp_path / f".cache{i}").mkdir()
+    (tmp_path / "b_dossier").mkdir()
+    (tmp_path / "a_fichier.txt").write_text("x", encoding="utf-8")
+    (tmp_path / "c_lien").symlink_to(tmp_path / "b_dossier")
+    (tmp_path / "boucle").symlink_to("boucle")
+
+    entries, err = list_folder_sync(str(tmp_path))
+    assert err == ""
+    assert [(e.name, e.is_dir) for e in entries] == [
+        ("b_dossier", True),
+        ("c_lien", True),
+        ("a_fichier.txt", False),
+        ("boucle", False),
+    ]
+
+
+def test_list_folder_reports_missing_folder(tmp_path: Path) -> None:
+    assert list_folder_sync(str(tmp_path / "absent")) == ([], "Dossier introuvable")
+
+
+def test_display_helpers() -> None:
+    assert display_text(os.fsdecode(b"caf\xe9.txt")) == "caf\ufffd.txt"
+    assert display_path("/home/bob", home="/home/bob") == "~"
+    assert display_path("/home/bob/Docs", home="/home/bob") == "~/Docs"
+    assert display_path("/home/bobby", home="/home/bob") == "/home/bobby"

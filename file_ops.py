@@ -22,7 +22,7 @@ import subprocess
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import gi
 
@@ -280,9 +280,9 @@ def paste_batch_sync(mode: str, sources: list[str], dest_dir: str) -> BatchResul
     return result
 
 
-def _dispatch(
-    fn: Callable[[], Optional[str]],
-    on_success: Optional[SuccessCallback] = None,
+def run_async(
+    fn: Callable[[], Any],
+    on_success: Optional[Callable[[Any], None]] = None,
     on_error: Optional[ErrorCallback] = None,
 ) -> None:
     """Exécute une opération bloquante dans un thread dédié puis notifie GTK."""
@@ -319,7 +319,7 @@ def create_folder_async(
     on_error: Optional[ErrorCallback] = None,
 ) -> None:
     """Crée un nouveau dossier dans parent_dir de manière asynchrone."""
-    _dispatch(lambda: create_folder_sync(parent_dir, folder_name), on_success, on_error)
+    run_async(lambda: create_folder_sync(parent_dir, folder_name), on_success, on_error)
 
 
 def rename_item_async(
@@ -329,7 +329,7 @@ def rename_item_async(
     on_error: Optional[ErrorCallback] = None,
 ) -> None:
     """Renomme un fichier ou dossier sans écraser un élément existant."""
-    _dispatch(lambda: rename_item_sync(src_path, new_name), on_success, on_error)
+    run_async(lambda: rename_item_sync(src_path, new_name), on_success, on_error)
 
 
 def copy_item_async(
@@ -339,7 +339,7 @@ def copy_item_async(
     on_error: Optional[ErrorCallback] = None,
 ) -> None:
     """Copie un fichier ou un dossier vers dest_dir avec nom unique si besoin."""
-    _dispatch(lambda: copy_item_sync(src_path, dest_dir), on_success, on_error)
+    run_async(lambda: copy_item_sync(src_path, dest_dir), on_success, on_error)
 
 
 def move_item_async(
@@ -349,7 +349,7 @@ def move_item_async(
     on_error: Optional[ErrorCallback] = None,
 ) -> None:
     """Déplace un fichier ou dossier vers dest_dir."""
-    _dispatch(lambda: move_item_sync(src_path, dest_dir), on_success, on_error)
+    run_async(lambda: move_item_sync(src_path, dest_dir), on_success, on_error)
 
 
 def paste_clipboard_async(
@@ -384,23 +384,22 @@ def paste_clipboard_async(
     threading.Thread(target=worker, daemon=True).start()
 
 
+def trash_item_sync(target_path: str) -> str:
+    path = str(Path(target_path))
+    if HAS_SEND2TRASH and _send2trash is not None:
+        _send2trash(path)
+    else:
+        Gio.File.new_for_path(path).trash(None)
+    return path
+
+
 def trash_item_async(
     target_path: str,
     on_success: Optional[SuccessCallback] = None,
     on_error: Optional[ErrorCallback] = None,
 ) -> None:
     """Envoie un fichier ou dossier à la corbeille (send2trash ou Gio)."""
-
-    def task() -> str:
-        path = str(Path(target_path))
-        if HAS_SEND2TRASH and _send2trash is not None:
-            _send2trash(path)
-        else:
-            gfile = Gio.File.new_for_path(path)
-            gfile.trash(None)
-        return path
-
-    _dispatch(task, on_success, on_error)
+    run_async(lambda: trash_item_sync(target_path), on_success, on_error)
 
 
 # ---------------------------------------------------------------------------
@@ -465,11 +464,12 @@ def get_file_gicon(path: str) -> Gio.Icon:
 
 
 def open_with_default_app(path: str) -> tuple[bool, str]:
-    """Ouvre un fichier avec l'application par défaut du système."""
-    if not path_lexists(path):
+    """Ouvre un fichier (chemin local ou URI) avec l'application par défaut du système."""
+    is_uri = "://" in path
+    if not is_uri and not path_lexists(path):
         return False, f"Élément introuvable : {path}"
     try:
-        uri = Gio.File.new_for_path(path).get_uri()
+        uri = path if is_uri else Gio.File.new_for_path(path).get_uri()
         Gio.AppInfo.launch_default_for_uri(uri, None)
         return True, ""
     except Exception as exc:

@@ -15,6 +15,7 @@ chmod 755 "$PKG"
 APP="$PKG/usr/share/$NAME"
 install -d "$APP" "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$ROOT/dist"
 install -m 644 "$SRC"/*.py "$SRC/style.css" "$APP/"
+(cd "$SRC" && find icons -name '*.svg' -exec install -D -m 644 {} "$APP/{}" \;)
 
 cat > "$PKG/usr/bin/$NAME" <<SH
 #!/bin/sh
@@ -46,6 +47,7 @@ Priority: optional
 Architecture: all
 Depends: python3, python3-gi, gir1.2-gtk-4.0
 Recommends: python3-send2trash, poppler-utils, git, gvfs-backends, gvfs-fuse, rclone, fuse3, python3-xlib
+Suggests: ffmpeg
 Maintainer: Dicko Alou <noreply@users.noreply.github.com>
 Description: Finder et Spotlight facon macOS pour Kali Linux
 CTL

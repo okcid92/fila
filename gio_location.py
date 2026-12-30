@@ -16,6 +16,27 @@ from gi.repository import Gio
 
 REMOTE_SCHEMES = ("sftp", "smb", "ftp", "ftps", "dav", "davs", "ssh")
 
+# Emplacements calculés, sans dossier réel derrière : récents et éléments d'un tag
+RECENTS_LOCATION = "recents://"
+TAG_PREFIX = "tag://"
+
+
+def is_virtual_location(location: str) -> bool:
+    """True pour « Récents » et les listes par tag."""
+    return location.startswith((RECENTS_LOCATION, TAG_PREFIX))
+
+
+def location_title(location: str) -> str:
+    """Nom court d'un emplacement, pour le titre de fenêtre et les onglets."""
+    if location.startswith(RECENTS_LOCATION):
+        return "Récents"
+    if location.startswith(TAG_PREFIX):
+        return location[len(TAG_PREFIX):]
+    if is_remote_location(location):
+        parsed = urlparse(location)
+        return os.path.basename(parsed.path.rstrip("/")) or parsed.netloc
+    return os.path.basename(location.rstrip("/")) or "/"
+
 
 def is_uri(location: str) -> bool:
     """True si location possède un schéma d'URI (file://, sftp://, smb://, etc.)."""
@@ -34,6 +55,8 @@ def is_remote_location(location: str) -> bool:
 
 def normalize_location(location: str) -> str:
     """Normalise un chemin local via abspath et préserve intactes les URI distantes."""
+    if is_virtual_location(location):
+        return location
     if is_remote_location(location):
         return location.rstrip("/") or location
     if is_uri(location):
@@ -71,6 +94,8 @@ def display_location(location: str) -> str:
 
 def parent_location(location: str) -> str:
     """Retourne l'emplacement parent (local ou URI distante)."""
+    if is_virtual_location(location):
+        return location
     gf = to_gfile(location)
     parent = gf.get_parent()
     if parent is None:
@@ -90,6 +115,8 @@ def join_location(base: str, child_name: str) -> str:
 
 def split_breadcrumbs(location: str) -> list[tuple[str, str]]:
     """Retourne la liste (libellé, cible) pour construire le fil d'Ariane."""
+    if is_virtual_location(location):
+        return [(location_title(location), location)]
     if is_remote_location(location):
         parsed = urlparse(location)
         root_uri = f"{parsed.scheme}://{parsed.netloc}/"

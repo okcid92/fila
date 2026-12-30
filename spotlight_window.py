@@ -24,6 +24,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+from urllib.parse import quote_plus
 
 import gi
 
@@ -32,11 +33,23 @@ gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
 from calculator import safe_calculate
+from file_model import folder_icon_name
 from file_ops import open_with_default_app, run_command_in_terminal
-from spotlight_index import FileIndex, UsageStore, convert_units, fuzzy_score
+from finder_dialogs import MacDialog, push_button
+from spotlight_index import (
+    FileIndex,
+    FolderEntry,
+    UsageStore,
+    convert_units,
+    display_path,
+    display_text,
+    fuzzy_score,
+    list_folder_sync,
+)
 from x11_window import position_window_top_center_x11
 
 MAX_RESULTS = 8
+MAX_APPS = 4  # laisse de la place aux fichiers
 DEBOUNCE_MS = 90
 
 
@@ -121,13 +134,27 @@ def _scan_desktop_apps() -> list[DesktopApp]:
     return apps
 
 
+def _file_icon(name: str) -> str:
+    """Icône de type déduite du nom seul, sans accès au disque."""
+    ctype, _uncertain = Gio.content_type_guess(display_text(name), None)
+    return Gio.content_type_get_generic_icon_name(ctype) or "text-x-generic"
+
+
+def list_folder_async(path: str, on_done: Callable[[list[FolderEntry], str], None]) -> None:
+    """Liste un dossier en arrière-plan (il peut être sur un montage réseau lent)."""
+    def worker() -> None:
+        entries, err = list_folder_sync(path)
+        GLib.idle_add(on_done, entries, err)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
 class SpotlightWindow(Gtk.ApplicationWindow):
     """Fenêtre flottante sans bordure inspirée de macOS Spotlight."""
 
     def __init__(
         self,
         app: Gtk.Application,
-        dark_theme: bool = False,
         on_open_folder: Optional[Callable[[str], None]] = None,
         on_quit: Optional[Callable[[], None]] = None,
     ) -> None:
@@ -141,12 +168,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.set_decorated(False)
         self.set_hide_on_close(True)
         self.add_css_class("spotlight-window")
-        if dark_theme:
-            self.add_css_class("dark-theme")
 
         self._on_open_folder = on_open_folder
         self._on_quit = on_quit
-        self._dark_theme = dark_theme
 
         self._apps: list[DesktopApp] = []
         self._apps_by_path: dict[str, DesktopApp] = {}
@@ -159,8 +183,14 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._debounce_id = 0
         self._allow_focus_hide = False
         self._confirm_open = False
-        # Navigation dossier (Tab/→ pour entrer, ←/Backspace pour remonter)
+        # Texte de recherche ayant produit les résultats affichés
+        self._results_query = ""
+        # Navigation dossier (Tab/→ pour entrer, ←/Backspace pour remonter, Échap pour quitter)
         self._browse_path: Optional[str] = None
+        self._browse_entries: Optional[list[FolderEntry]] = None  # None : chargement en cours
+        self._browse_error = ""
+        self._browse_token = 0
+        self._browse_origin_query = ""
 
         self._build_ui()
         self._bind_events()
@@ -176,15 +206,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self.set_child(shell)
 
         entry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        search_icon = Gtk.Image.new_from_icon_name("system-search-symbolic")
-        search_icon.set_pixel_size(22)
-        search_icon.set_margin_start(10)
-        search_icon.set_opacity(0.65)
-        entry_row.append(search_icon)
-
         self._entry = Gtk.SearchEntry()
         self._entry.add_css_class("spotlight-entry")
-        self._entry.set_placeholder_text("Applications, fichiers, calculs, conversions ou > commande…")
+        self._entry.set_placeholder_text("Recherche Spotlight")
         self._entry.set_hexpand(True)
         self._entry.connect("search-changed", self._on_search_changed)
         self._entry.connect("activate", self._on_entry_activate)
@@ -198,17 +222,14 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
         # Breadcrumb de navigation dossier (visible uniquement en mode browse)
         self._browse_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self._browse_bar.add_css_class("spotlight-separator")
-        self._browse_bar.set_margin_start(10)
-        self._browse_bar.set_margin_end(10)
-        self._browse_bar.set_margin_top(4)
-        self._browse_bar.set_margin_bottom(2)
+        self._browse_bar.add_css_class("spotlight-browse")
         self._browse_lbl = Gtk.Label(label="", xalign=0, hexpand=True)
         self._browse_lbl.add_css_class("meta-dim")
         self._browse_lbl.set_ellipsize(3)
         back_btn = Gtk.Button.new_from_icon_name("go-previous-symbolic")
         back_btn.add_css_class("flat")
         back_btn.set_tooltip_text("Remonter (← ou Retour arrière)")
+        back_btn.set_focus_on_click(False)
         back_btn.connect("clicked", lambda _b: self._browse_up())
         self._browse_bar.append(back_btn)
         self._browse_bar.append(self._browse_lbl)
@@ -263,8 +284,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._allow_focus_hide = False
         self._confirm_open = False
         self._clear_error()
-        self._browse_path = None
-        self._browse_bar.set_visible(False)
+        self._reset_browse()
         self._entry.set_text("")
         self._show_recent_apps()
         self._position_top_center()
@@ -283,13 +303,6 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         else:
             self.show_spotlight()
 
-    def set_dark_theme(self, enabled: bool) -> None:
-        self._dark_theme = enabled
-        if enabled:
-            self.add_css_class("dark-theme")
-        else:
-            self.remove_css_class("dark-theme")
-
     def _on_active_changed(self, _win: Gtk.Window, _pspec: object) -> None:
         if self._allow_focus_hide and not self._confirm_open and not self.is_active() and self.get_visible():
             self.set_visible(False)
@@ -307,7 +320,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             return True
         if keyval == Gdk.KEY_Escape:
             if self._browse_path is not None:
-                self._browse_up()
+                self._exit_browse()
             else:
                 self.set_visible(False)
             return True
@@ -324,15 +337,26 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             self._execute_selected()
             return True
-        # Tab ou → : entrer dans le dossier sélectionné
-        if keyval in (Gdk.KEY_Tab, Gdk.KEY_Right):
-            self._browse_into_selected()
-            return True
-        # ← ou Backspace (hors saisie) : remonter d'un niveau
-        if keyval in (Gdk.KEY_Left, Gdk.KEY_BackSpace) and self._browse_path is not None:
+        # Tab ou → : entrer dans le dossier sélectionné (→ seulement en fin de texte)
+        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        if keyval == Gdk.KEY_Tab and not ctrl:
+            return self._browse_into_selected()
+        if keyval == Gdk.KEY_Right and not ctrl and not shift and self._cursor_at_end():
+            return self._browse_into_selected()
+        # ← ou Backspace (champ vide) : remonter d'un niveau
+        if (
+            keyval in (Gdk.KEY_Left, Gdk.KEY_BackSpace)
+            and self._browse_path is not None
+            and not self._entry.get_text()
+        ):
             self._browse_up()
             return True
         return False
+
+    def _cursor_at_end(self) -> bool:
+        if self._entry.get_selection_bounds():
+            return False
+        return self._entry.get_position() >= len(self._entry.get_text())
 
     def _move_selection(self, delta: int) -> None:
         selectable_rows = sorted(self._row_to_result_idx.keys())
@@ -354,33 +378,41 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
         self._clear_error()
-        self._search_token += 1
-        token = self._search_token
-
-        if self._debounce_id:
-            GLib.source_remove(self._debounce_id)
-            self._debounce_id = 0
-
+        token = self._new_search()
         query = entry.get_text().strip()
 
-        # En mode navigation : filtrer le contenu du dossier courant
-        if self._browse_path is not None:
-            if not query:
-                self._show_browse_contents(self._browse_path, token)
-            else:
-                self._run_browse_search(query, token)
-            return
-
-        if not query:
-            self._show_recent_apps()
-            return
-
-        # Les commandes, calculs et conversions sont instantanés
-        if query.startswith(">"):
-            self._run_search(query, token)
+        # Filtre de dossier, champ vide et commandes sont instantanés
+        if self._browse_path is not None or not query or query.startswith(">"):
+            self._search_now(query, token)
             return
 
         self._debounce_id = GLib.timeout_add(DEBOUNCE_MS, self._run_debounced_search, query, token)
+
+    def _new_search(self) -> int:
+        """Périme les résultats affichés et annule la recherche en attente."""
+        self._search_token += 1
+        if self._debounce_id:
+            GLib.source_remove(self._debounce_id)
+            self._debounce_id = 0
+        return self._search_token
+
+    def _search_now(self, query: str, token: int) -> None:
+        if self._browse_path is not None:
+            self._render_browse(query, token)
+        elif not query:
+            self._show_recent_apps()
+        else:
+            self._run_search(query, token)
+
+    def _sync_results_with_entry(self) -> None:
+        """Relance la recherche si le texte a changé depuis les résultats affichés.
+
+        `search-changed` est émis en différé : sans cela, Entrée juste après la
+        frappe exécuterait un résultat de l'ancienne recherche.
+        """
+        query = self._entry.get_text().strip()
+        if query != self._results_query:
+            self._search_now(query, self._new_search())
 
     def _run_debounced_search(self, query: str, token: int) -> bool:
         self._debounce_id = 0
@@ -389,40 +421,47 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._run_search(query, token)
         return False
 
-    def _run_browse_search(self, query: str, token: int) -> None:
-        """Filtre le contenu du dossier courant selon la requête."""
-        if self._browse_path is None:
+    def _render_browse(self, query: str, token: int) -> None:
+        """Affiche le contenu (déjà chargé) du dossier courant, filtré par la requête."""
+        self._results_query = query
+        path = self._browse_path
+        if path is None:
             return
         results: list[SpotlightResult] = []
+        if self._browse_error:
+            results.append(SpotlightResult(
+                kind="file",
+                category="Erreur",
+                title=self._browse_error,
+                subtitle=display_path(path),
+                badge="Erreur",
+                icon_name="dialog-error-symbolic",
+                payload=path,
+                token=token,
+            ))
         q = query.lower()
-        try:
-            entries = sorted(os.scandir(self._browse_path), key=lambda e: (not e.is_dir(), e.name.lower()))
-            for entry in entries:
-                if entry.name.startswith("."):
-                    continue
-                if q and q not in entry.name.lower():
-                    continue
-                is_dir = entry.is_dir(follow_symlinks=False)
-                results.append(SpotlightResult(
-                    kind="file",
-                    category="Contenu du dossier",
-                    title=entry.name,
-                    subtitle=entry.path.replace(str(Path.home()), "~", 1),
-                    badge="Dossier" if is_dir else "Fichier",
-                    icon_name="folder-symbolic" if is_dir else "text-x-generic-symbolic",
-                    payload=entry.path,
-                    usage_key=f"file:{entry.path}",
-                    token=token,
-                ))
-                if len(results) >= MAX_RESULTS:
-                    break
-        except PermissionError:
-            pass
+        for entry in self._browse_entries or []:
+            if q not in entry.name.lower():
+                continue
+            results.append(SpotlightResult(
+                kind="file",
+                category="Contenu du dossier",
+                title=display_text(entry.name),
+                subtitle=display_path(entry.path),
+                badge="Dossier" if entry.is_dir else "Fichier",
+                icon_name=folder_icon_name(entry.path) if entry.is_dir else _file_icon(entry.name),
+                payload=entry.path,
+                usage_key=f"file:{entry.path}",
+                token=token,
+            ))
+            if len(results) >= MAX_RESULTS:
+                break
         self._render_results(results)
 
     def _show_recent_apps(self) -> None:
         self._search_token += 1
         token = self._search_token
+        self._results_query = ""
         recent_keys = self._usage.recent_keys(prefix="app:", limit=5)
         recents: list[SpotlightResult] = []
         for key in recent_keys:
@@ -447,6 +486,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
     def _run_search(self, query: str, token: int) -> None:
         if token != self._search_token:
             return
+        self._results_query = query
 
         results: list[SpotlightResult] = []
 
@@ -528,7 +568,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
                 score += self._usage.bonus(f"app:{app.desktop_path}")
                 scored_apps.append((score, app))
         scored_apps.sort(key=lambda pair: (-pair[0], pair[1].name.lower()))
-        for _, app in scored_apps[:MAX_RESULTS]:
+        for _, app in scored_apps[:MAX_APPS]:
             results.append(
                 SpotlightResult(
                     kind="app",
@@ -546,23 +586,36 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         # 6. Fichiers depuis l'index en mémoire (instantané, non bloquant)
         remaining = max(0, MAX_RESULTS - len(results))
         if len(query) >= 2 and remaining > 0 and self._file_index.ready:
-            home = str(Path.home())
             for fitem in self._file_index.search(query, limit=remaining, usage=self._usage):
                 results.append(
                     SpotlightResult(
                         kind="file",
                         category="Fichiers",
-                        title=fitem.name,
-                        subtitle=fitem.path.replace(home, "~", 1),
+                        title=display_text(fitem.name),
+                        subtitle=display_path(fitem.path),
                         badge="Dossier" if fitem.is_dir else "Fichier",
-                        icon_name="folder-symbolic" if fitem.is_dir else "text-x-generic-symbolic",
+                        icon_name=folder_icon_name(fitem.path) if fitem.is_dir else _file_icon(fitem.name),
                         payload=fitem.path,
                         usage_key=f"file:{fitem.path}",
                         token=token,
                     )
                 )
 
-        self._render_results(results[:MAX_RESULTS])
+        # 7. Recherche sur le Web, toujours proposée en dernier
+        results = results[: MAX_RESULTS - 1]
+        results.append(
+            SpotlightResult(
+                kind="web",
+                category="Web",
+                title=f"Rechercher « {query} »",
+                subtitle="Ouvre le navigateur par défaut",
+                badge="DuckDuckGo",
+                icon_name="web-browser-symbolic",
+                payload=query,
+                token=token,
+            )
+        )
+        self._render_results(results)
 
     def _render_results(self, results: list[SpotlightResult]) -> None:
         # Préserver la sélection courante si l'élément est toujours présent
@@ -598,7 +651,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
                 hdr_row.set_selectable(False)
                 hdr_row.set_activatable(False)
                 hdr_row.add_css_class("spotlight-section-row")
-                hdr_lbl = Gtk.Label(label=res.category.upper(), xalign=0)
+                hdr_lbl = Gtk.Label(label=res.category, xalign=0)
                 hdr_lbl.add_css_class("spotlight-section-title")
                 hdr_row.set_child(hdr_lbl)
                 self._results_list.append(hdr_row)
@@ -612,7 +665,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
             text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
             title_lbl = Gtk.Label(label=res.title, xalign=0)
-            title_lbl.add_css_class("spotlight-result-title")
+            title_lbl.add_css_class("spotlight-answer" if res.kind in ("calc", "conv") else "spotlight-result-title")
             title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
             sub_lbl = Gtk.Label(label=res.subtitle, xalign=0)
             sub_lbl.add_css_class("spotlight-result-sub")
@@ -665,7 +718,18 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self._run_result(self._current_results[idx])
 
     def _execute_selected(self, open_in_finder: bool = False) -> None:
+        self._sync_results_with_entry()
         if not self._current_results:
+            # Dossier vide : Entrée ouvre le dossier parcouru lui-même
+            if (
+                self._browse_path is not None
+                and self._browse_entries is not None
+                and not self._results_query
+                and self._on_open_folder is not None
+            ):
+                path = self._browse_path
+                self.set_visible(False)
+                self._on_open_folder(path)
             return
         selected = self._results_list.get_selected_row()
         if selected is None:
@@ -675,30 +739,45 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if 0 <= idx < len(self._current_results):
             self._run_result(self._current_results[idx], open_in_finder=open_in_finder)
 
-    def _browse_into_selected(self) -> None:
-        """Entre dans le dossier sélectionné (Tab / →)."""
-        if not self._current_results:
-            return
+    def _browse_into_selected(self) -> bool:
+        """Entre dans le dossier sélectionné (Tab / →). False si ce n'est pas un dossier."""
+        self._sync_results_with_entry()
         selected = self._results_list.get_selected_row()
         if selected is None:
-            return
+            return False
         idx = self._row_to_result_idx.get(selected.get_index())
         if idx is None or idx >= len(self._current_results):
-            return
+            return False
         res = self._current_results[idx]
-        if res.kind == "file" and os.path.isdir(res.payload):
-            self._enter_browse(res.payload)
+        if res.kind != "file" or res.payload == self._browse_path or not os.path.isdir(res.payload):
+            return False
+        self._enter_browse(res.payload)
+        return True
 
     def _enter_browse(self, path: str) -> None:
         """Active le mode navigation sur le dossier `path`."""
+        if self._browse_path is None:
+            self._browse_origin_query = self._entry.get_text()
         self._browse_path = path
-        home = str(Path.home())
-        display = path.replace(home, "~", 1)
-        self._browse_lbl.set_text(f"📁  {display}")
+        self._browse_entries = None
+        self._browse_error = ""
+        self._browse_token += 1
+        browse_token = self._browse_token
+        self._browse_lbl.set_text(f"📁  {display_path(path)}")
         self._browse_bar.set_visible(True)
         self._entry.set_text("")
-        self._search_token += 1
-        self._show_browse_contents(path, self._search_token)
+        self._entry.grab_focus()
+        self._render_browse("", self._new_search())
+
+        def on_listed(entries: list[FolderEntry], err: str) -> bool:
+            # Ignorer un dossier quitté pendant son chargement
+            if browse_token == self._browse_token:
+                self._browse_entries = entries
+                self._browse_error = err
+                self._render_browse(self._entry.get_text().strip(), self._new_search())
+            return False
+
+        list_folder_async(path, on_listed)
 
     def _browse_up(self) -> None:
         """Remonte d'un niveau dans la navigation."""
@@ -706,76 +785,35 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             return
         parent = os.path.dirname(self._browse_path)
         if parent == self._browse_path or not parent:
-            self._browse_path = None
-            self._browse_bar.set_visible(False)
-            self._show_recent_apps()
+            self._exit_browse()
             return
         self._enter_browse(parent)
 
-    def _show_browse_contents(self, path: str, token: int) -> None:
-        """Affiche le contenu d'un dossier dans la liste Spotlight."""
-        results: list[SpotlightResult] = []
-        try:
-            entries = sorted(os.scandir(path), key=lambda e: (not e.is_dir(), e.name.lower()))
-            for entry in entries[:MAX_RESULTS]:
-                if entry.name.startswith("."):
-                    continue
-                is_dir = entry.is_dir(follow_symlinks=False)
-                results.append(SpotlightResult(
-                    kind="file",
-                    category="Contenu du dossier",
-                    title=entry.name,
-                    subtitle=entry.path.replace(str(Path.home()), "~", 1),
-                    badge="Dossier" if is_dir else "Fichier",
-                    icon_name="folder-symbolic" if is_dir else "text-x-generic-symbolic",
-                    payload=entry.path,
-                    usage_key=f"file:{entry.path}",
-                    token=token,
-                ))
-        except PermissionError:
-            results.append(SpotlightResult(
-                kind="file",
-                category="Erreur",
-                title="Permission refusée",
-                subtitle=path,
-                badge="Erreur",
-                icon_name="dialog-error-symbolic",
-                payload=path,
-                token=token,
-            ))
-        self._render_results(results)
+    def _reset_browse(self) -> None:
+        self._browse_path = None
+        self._browse_entries = None
+        self._browse_error = ""
+        self._browse_token += 1
+        self._browse_bar.set_visible(False)
+
+    def _exit_browse(self) -> None:
+        """Quitte la navigation et rétablit la recherche de départ."""
+        self._reset_browse()
+        self._clear_error()
+        self._entry.set_text(self._browse_origin_query)
+        self._entry.grab_focus()
+        self._entry.set_position(-1)
+        self._search_now(self._browse_origin_query.strip(), self._new_search())
 
     def _confirm_action(self, title: str, message: str, confirm_label: str, on_confirm: Callable[[], None]) -> None:
         self._confirm_open = True
-        dialog = Gtk.Window(title=title, transient_for=self, modal=True, default_width=400, resizable=False)
-        dialog.add_css_class("mac-window")
-        if self._dark_theme:
-            dialog.add_css_class("dark-theme")
-
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        box.set_margin_top(18)
-        box.set_margin_bottom(16)
-        box.set_margin_start(18)
-        box.set_margin_end(18)
-        box.append(Gtk.Label(label=message, xalign=0, wrap=True))
-
-        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
-        cancel_btn = Gtk.Button(label="Annuler")
-        ok_btn = Gtk.Button(label=confirm_label)
-        ok_btn.add_css_class("suggested-action")
-
-        def close_dlg() -> None:
-            self._confirm_open = False
-            dialog.close()
-
-        cancel_btn.connect("clicked", lambda _b: close_dlg())
-        ok_btn.connect("clicked", lambda _b: (close_dlg(), on_confirm()))
+        dialog = MacDialog(self, title, 400)
         dialog.connect("close-request", lambda _w: (setattr(self, "_confirm_open", False), False)[1])
-
-        btns.append(cancel_btn)
-        btns.append(ok_btn)
-        box.append(btns)
-        dialog.set_child(box)
+        dialog.body.append(Gtk.Label(label=message, xalign=0, wrap=True))
+        dialog.add_buttons(
+            push_button("Annuler", dialog.close),
+            push_button(confirm_label, lambda: (dialog.close(), on_confirm()), "suggested-action"),
+        )
         dialog.present()
 
     def _run_result(self, res: SpotlightResult, open_in_finder: bool = False) -> None:
@@ -806,6 +844,12 @@ class SpotlightWindow(Gtk.ApplicationWindow):
                 confirm_label="Confirmer",
                 on_confirm=lambda: self._launch_system(cmd_parts, res.title),
             )
+        elif res.kind == "web":
+            try:
+                Gio.AppInfo.launch_default_for_uri(f"https://duckduckgo.com/?q={quote_plus(res.payload)}", None)
+                self.set_visible(False)
+            except GLib.Error as exc:
+                self._show_error(f"Impossible d'ouvrir le navigateur : {exc.message}")
         elif res.kind == "app":
             try:
                 app_info = Gio.DesktopAppInfo.new_from_filename(res.payload)

@@ -1,99 +1,527 @@
 """
-finder_views.py — Vues GTK4 modernes (Gtk.ListView / Gtk.ColumnView) pour le Finder.
+finder_views.py — Les quatre vues du Finder, toutes virtualisées.
 
-Remplace Gtk.ListBox par des vues virtualisées adossées à Gio.ListStore :
-- MillerColumn : colonne unique virtualisée (Gtk.ListView + Gtk.SingleSelection)
-- FileListView : vue liste triable par colonne (Gtk.ColumnView + Gtk.MultiSelection)
-- MetadataPreviewPanel : panneau de métadonnées fichier dans la vue colonnes
+- IconGridView : icônes avec vignettes (Gtk.GridView)
+- FileListView : liste à colonnes triables, avec en-têtes de groupe (Gtk.ColumnView)
+- MillerColumn : une colonne de la vue en colonnes (Gtk.ListView)
+- GalleryView : grand aperçu et bande de vignettes (Gtk.ListView horizontale)
+- MetadataPreviewPanel : panneau d'aperçu et de métadonnées
+
+Les vues ne font que signaler les événements ; FinderWindow décide de la suite.
 """
 
 from __future__ import annotations
 
-import os
 from typing import Callable, Optional
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango
+gi.require_version("Graphene", "1.0")
+from gi.repository import Gdk, Gio, GLib, Graphene, Gtk, Pango
 
-from file_model import FileItem
-from file_ops import (
-    format_mtime,
-    format_permissions,
-    format_size,
-)
+import thumbnails
+from file_model import FileItem, kind_label
+from file_ops import clipboard, format_mtime, format_permissions, format_size
+from file_tags import TAG_CSS
 from gio_location import normalize_location
+from spotlight_index import display_text
+
+DropCallback = Callable[[list[str], str, bool], None]  # (chemins, dossier cible, déplacer)
+
+SHOW_EXTENSIONS = True  # synchronisé avec les réglages par FinderWindow
 
 
-def _attach_row_gestures(
-    widget: Gtk.Widget,
-    get_item: Callable[[], Optional[FileItem]],
-    on_right_click: Callable[[Gtk.GestureClick, Gtk.Widget, float, float, Optional[FileItem]], None],
-) -> None:
-    """Attache un clic droit qui réclame l'événement pour éviter le menu du fond."""
-    rclick = Gtk.GestureClick(button=3)
-    rclick.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+def display_name(item: FileItem) -> str:
+    """Nom affiché, sans extension si l'utilisateur les masque."""
+    name = display_text(item.name)
+    if SHOW_EXTENSIONS or item.is_dir or name.startswith("."):
+        return name
+    stem, dot, _ext = name.rpartition(".")
+    return stem if dot and stem else name
 
-    def _on_pressed(gesture: Gtk.GestureClick, _n_press: int, x: float, y: float) -> None:
-        item = get_item()
+
+# ---------------------------------------------------------------------------
+# Briques communes
+# ---------------------------------------------------------------------------
+
+def tag_dots(tags: list[str], outlined: bool = False) -> Gtk.Box:
+    box = Gtk.Box(spacing=2, valign=Gtk.Align.CENTER)
+    fill_tag_dots(box, tags, outlined)
+    return box
+
+
+def fill_tag_dots(box: Gtk.Box, tags: list[str], outlined: bool = False) -> None:
+    child = box.get_first_child()
+    while child is not None:
+        box.remove(child)
+        child = box.get_first_child()
+    for tag in tags[:3]:
+        dot = Gtk.Box(valign=Gtk.Align.CENTER, tooltip_text=tag)
+        dot.add_css_class("tag-dot")
+        dot.add_css_class(TAG_CSS.get(tag, "tag-custom"))
+        if outlined:
+            dot.add_css_class("outlined")
+        box.append(dot)
+    box.set_visible(bool(tags))
+
+
+def _toggle_class(widget: Gtk.Widget, name: str, on: bool) -> None:
+    (widget.add_css_class if on else widget.remove_css_class)(name)
+
+
+def _style_entry(widget: Gtk.Widget, item: FileItem) -> None:
+    _toggle_class(widget, "hidden-entry", item.is_hidden)
+    _toggle_class(widget, "cut-entry", clipboard.mode == "cut" and item.path in clipboard.paths)
+
+
+class ThumbImage(Gtk.Stack):
+    """Icône du fichier, remplacée par sa vignette dès qu'elle est prête."""
+
+    def __init__(self, size: int, framed: bool = True) -> None:
+        super().__init__(halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self._size = size
+        self._framed = framed
+        self._wanted: Optional[str] = None
+        self._icon = Gtk.Image(pixel_size=size)
+        self._picture = Gtk.Picture(can_shrink=True, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        if framed:
+            self._picture.add_css_class("thumb")
+        self.add_child(self._icon)
+        self.add_child(self._picture)
+        self.set_size_request(size, size)
+
+    def show_item(self, item: FileItem) -> None:
+        self._wanted = item.path
+        self._icon.set_from_gicon(item.icon)
+        self.set_visible_child(self._icon)
+        # Résolution doublée, bornée : net sur écran dense sans gonfler le cache
+        thumbnails.request(item, min(1600, self._size * 2), lambda tex, p=item.path: self._on_ready(p, tex))
+
+    def _on_ready(self, path: str, texture: Optional[Gdk.Texture]) -> None:
+        if texture is None or path != self._wanted:
+            return
+        scale = min(self._size / texture.get_width(), self._size / texture.get_height(), 1.0)
+        width, height = max(1.0, texture.get_width() * scale), max(1.0, texture.get_height() * scale)
+        # Redessinée à la taille voulue : Gtk.Picture prend sinon celle de la texture
+        snapshot = Gtk.Snapshot()
+        snapshot.append_texture(texture, Graphene.Rect().init(0, 0, width, height))
+        paintable = snapshot.to_paintable(Graphene.Size().init(width, height))
+        if not self._framed:  # lignes : Gtk.Image garde un carré fixe, les noms restent alignés
+            self._icon.set_from_paintable(paintable)
+            return
+        self._picture.set_paintable(paintable)
+        self.set_visible_child(self._picture)
+
+    def clear(self) -> None:
+        self._wanted = None
+        self._picture.set_paintable(None)
+
+
+def _attach_right_click(widget: Gtk.Widget, handler: Callable[[float, float], None]) -> None:
+    click = Gtk.GestureClick(button=3)
+
+    def on_pressed(gesture: Gtk.GestureClick, _n: int, x: float, y: float) -> None:
         gesture.set_state(Gtk.EventSequenceState.CLAIMED)
-        on_right_click(gesture, widget, x, y, item)
+        handler(x, y)
 
-    rclick.connect("pressed", _on_pressed)
-    widget.add_controller(rclick)
+    click.connect("pressed", on_pressed)
+    widget.add_controller(click)
 
 
-def _attach_drag_source(
-    widget: Gtk.Widget,
-    get_paths: Callable[[], list[str]],
-) -> None:
-    """Configure le glisser-déposer sortant (text/uri-list) sur un élément."""
-    source = Gtk.DragSource()
-    source.set_actions(Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+def _attach_drag_source(widget: Gtk.Widget, get_items: Callable[[], list[FileItem]]) -> None:
+    """Glisser-déposer sortant (text/uri-list)."""
+    source = Gtk.DragSource(actions=Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
 
-    def _on_prepare(_src: Gtk.DragSource, _x: float, _y: float) -> Optional[Gdk.ContentProvider]:
-        paths = get_paths()
-        if not paths:
+    def on_prepare(src: Gtk.DragSource, _x: float, _y: float) -> Optional[Gdk.ContentProvider]:
+        items = get_items()
+        if not items:
             return None
-        uris = "\r\n".join(Gio.File.new_for_path(p).get_uri() for p in paths) + "\r\n"
-        bytes_val = GLib.Bytes.new(uris.encode("utf-8"))
-        return Gdk.ContentProvider.new_for_bytes("text/uri-list", bytes_val)
+        theme = Gtk.IconTheme.get_for_display(widget.get_display())
+        src.set_icon(theme.lookup_by_gicon(items[0].icon, 48, 1, Gtk.TextDirection.NONE, 0), 24, 24)
+        uris = "".join(f"{it.uri}\r\n" for it in items)
+        return Gdk.ContentProvider.new_for_bytes("text/uri-list", GLib.Bytes.new(uris.encode("utf-8")))
 
-    source.connect("prepare", _on_prepare)
+    source.connect("prepare", on_prepare)
     widget.add_controller(source)
 
 
 def attach_drop_target(
     widget: Gtk.Widget,
-    on_drop_paths: Callable[[list[str], bool], None],
+    on_drop_paths: DropCallback,
+    get_dir: Callable[[], Optional[str]],
 ) -> None:
-    """Configure le glisser-déposer entrant (text/uri-list) sur un dossier/vue."""
-    target = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
-    target.set_gtypes([Gdk.FileList])
+    """Glisser-déposer entrant. `get_dir` retourne le dossier cible, ou None pour refuser."""
+    target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY | Gdk.DragAction.MOVE)
+    target.connect("accept", lambda _t, _d: get_dir() is not None)
 
-    def _on_drop(dt: Gtk.DropTarget, value: object, _x: float, _y: float) -> bool:
-        paths: list[str] = []
-        if isinstance(value, Gdk.FileList):
-            for gfile in value.get_files():
-                p = gfile.get_path()
-                if p:
-                    paths.append(p)
-        if not paths:
+    def on_enter(_t: Gtk.DropTarget, _x: float, _y: float) -> Gdk.DragAction:
+        widget.add_css_class("drop-hover")
+        return Gdk.DragAction.COPY
+
+    def on_drop(dt: Gtk.DropTarget, value: object, _x: float, _y: float) -> bool:
+        widget.remove_css_class("drop-hover")
+        dest = get_dir()
+        paths = [f.get_path() for f in value.get_files() if f.get_path()] if isinstance(value, Gdk.FileList) else []
+        if dest is None or not paths:
             return False
         drop = dt.get_current_drop()
         actions = drop.get_actions() if drop is not None else Gdk.DragAction.COPY
         is_move = bool(actions & Gdk.DragAction.MOVE) and not bool(actions & Gdk.DragAction.COPY)
-        on_drop_paths(paths, is_move)
+        on_drop_paths(paths, dest, is_move)
         return True
 
-    target.connect("drop", _on_drop)
+    target.connect("enter", on_enter)
+    target.connect("leave", lambda _t: widget.remove_css_class("drop-hover"))
+    target.connect("drop", on_drop)
     widget.add_controller(target)
 
 
-class MillerColumn(Gtk.ScrolledWindow):
-    """Colonne unique virtualisée (Gtk.ListView + Gio.ListStore)."""
+def _group_sorter() -> Gtk.CustomSorter:
+    # Les éléments arrivent déjà groupés : il suffit de distinguer deux groupes
+    return Gtk.CustomSorter.new(lambda a, b, _u: (a.group_rank > b.group_rank) - (a.group_rank < b.group_rank), None)
+
+
+def _group_header_factory() -> Gtk.SignalListItemFactory:
+    factory = Gtk.SignalListItemFactory()
+
+    def setup(_f: object, header: Gtk.ListHeader) -> None:
+        label = Gtk.Label(xalign=0)
+        label.add_css_class("group-header")
+        header.set_child(label)
+
+    factory.connect("setup", setup)
+    factory.connect("bind", lambda _f, header: header.get_child().set_text(header.get_item().group))
+    return factory
+
+
+# ---------------------------------------------------------------------------
+# Base des vues
+# ---------------------------------------------------------------------------
+
+class ItemsView(Gtk.Box):
+    """Modèle, sélection multiple et états (chargement, vide, erreur) d'une vue."""
+
+    def __init__(
+        self,
+        on_selection_change: Callable[[list[FileItem]], None],
+        on_activate: Callable[[FileItem], None],
+        on_right_click: Callable[[Gtk.Widget, float, float, Optional[FileItem]], None],
+        on_drop_paths: DropCallback,
+        get_dir: Callable[[], Optional[str]],
+        single: bool = False,
+    ) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
+        self.add_css_class("content-area")
+        self._on_selection_change = on_selection_change
+        self._on_activate = on_activate
+        self._on_right_click = on_right_click
+        self._on_drop_paths = on_drop_paths
+        self._suppress = False
+        self._signature: list[tuple] = []
+
+        self.store = Gio.ListStore.new(FileItem)
+        self.model = Gtk.SortListModel.new(self.store, None)
+        if single:
+            self.selection = Gtk.SingleSelection(model=self.model, autoselect=False, can_unselect=True)
+        else:
+            self.selection = Gtk.MultiSelection.new(self.model)
+        self.selection.connect("selection-changed", self._handle_selection_changed)
+
+        self.view = self.create_view()
+        self.view.connect("activate", self._handle_activate)
+
+        self._stack = Gtk.Stack(vexpand=True, hexpand=True)
+        spinner = Gtk.Spinner(spinning=True, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self._stack.add_named(spinner, "loading")
+        body = self.wrap_view(self.view)
+        self._stack.add_named(body, "list")
+        self._message = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER, valign=Gtk.Align.CENTER, margin_start=16, margin_end=16)
+        self._stack.add_named(self._message, "message")
+        self.append(self._stack)
+
+        _attach_right_click(self, lambda x, y: self._on_right_click(self, x, y, None))
+        attach_drop_target(self, on_drop_paths, get_dir)
+
+    # -- À définir par chaque vue ------------------------------------------
+
+    def create_view(self) -> Gtk.Widget:
+        raise NotImplementedError
+
+    def wrap_view(self, view: Gtk.Widget) -> Gtk.Widget:
+        return Gtk.ScrolledWindow(child=view, vexpand=True, hexpand=True)
+
+    # -- Cellules ----------------------------------------------------------
+
+    def equip_cell(self, widget: Gtk.Widget, list_item: Gtk.ListItem) -> None:
+        """Clic droit, glisser et déposer sur une cellule."""
+        _attach_right_click(widget, lambda x, y: self._on_cell_right_click(widget, x, y, list_item))
+        _attach_drag_source(widget, lambda: self._drag_items(list_item.get_item()))
+
+        def folder() -> Optional[str]:
+            item = list_item.get_item()
+            return item.path if item is not None and item.is_dir else None
+
+        attach_drop_target(widget, self._on_drop_paths, folder)
+
+    def _drag_items(self, item: Optional[FileItem]) -> list[FileItem]:
+        if item is None:
+            return []
+        selected = self.get_selected_items()
+        return selected if item in selected else [item]
+
+    def _on_cell_right_click(self, widget: Gtk.Widget, x: float, y: float, list_item: Gtk.ListItem) -> None:
+        item = list_item.get_item()
+        if item is not None and not list_item.get_selected():
+            self.selection.select_item(list_item.get_position(), True)
+        self._on_right_click(widget, x, y, item)
+
+    # -- Sélection ---------------------------------------------------------
+
+    def _handle_selection_changed(self, *_args: object) -> None:
+        if not self._suppress:
+            self._on_selection_change(self.get_selected_items())
+
+    def _handle_activate(self, _view: Gtk.Widget, position: int) -> None:
+        item = self.model.get_item(position)
+        if item is not None:
+            self._on_activate(item)
+
+    def get_selected_items(self) -> list[FileItem]:
+        bitset = self.selection.get_selection()
+        return [self.model.get_item(bitset.get_nth(i)) for i in range(bitset.get_size())]
+
+    def select_paths_silently(self, paths: list[str]) -> list[FileItem]:
+        """Sélectionne les chemins présents sans prévenir la fenêtre."""
+        wanted = {normalize_location(p) for p in paths}
+        if not wanted:
+            return []
+        hits = [i for i in range(self.model.get_n_items()) if normalize_location(self.model.get_item(i).path) in wanted]
+        self._suppress = True
+        try:
+            for n, idx in enumerate(hits):
+                self.selection.select_item(idx, n == 0)
+        finally:
+            self._suppress = False
+        if hits:
+            self.scroll_to(hits[0])
+        return [self.model.get_item(i) for i in hits]
+
+    def scroll_to(self, idx: int, focus: bool = False) -> None:
+        """Rend l'élément visible (GTK 4.12+)."""
+        flags = Gtk.ListScrollFlags.FOCUS if focus else Gtk.ListScrollFlags.NONE
+        if isinstance(self.view, Gtk.ColumnView):
+            self.view.scroll_to(idx, None, flags, None)
+        else:
+            self.view.scroll_to(idx, flags, None)
+
+    def move_selection(self, delta: int) -> None:
+        count = self.model.get_n_items()
+        if count == 0:
+            return
+        bitset = self.selection.get_selection()
+        if bitset.get_size() == 0:
+            nxt = 0 if delta >= 0 else count - 1
+        else:
+            nxt = max(0, min(count - 1, bitset.get_nth(0) + delta))
+        self.selection.select_item(nxt, True)
+        self.scroll_to(nxt, focus=True)
+
+    # -- Contenu -----------------------------------------------------------
+
+    def set_loading(self) -> None:
+        self._stack.set_visible_child_name("loading")
+
+    def set_entries(self, items: list[FileItem], error: Optional[str] = None, empty_text: str = "Dossier vide") -> None:
+        self._suppress = True
+        try:
+            # Contenu identique : ne rien reconstruire, le défilement est conservé
+            signature = [] if error else [(it.path, it.mtime, it.size, it.mode, tuple(it.tags), it.group) for it in items]
+            if signature != self._signature:
+                self._signature = signature
+                self.store.splice(0, self.store.get_n_items(), [] if error else items)
+            self.selection.unselect_all()
+        finally:
+            self._suppress = False
+        if error or not items:
+            self._message.set_text(error or empty_text)
+            self._message.set_css_classes(["permission-error-label" if error else "empty-state-label"])
+            self._stack.set_visible_child_name("message")
+        else:
+            self._stack.set_visible_child_name("list")
+
+    def refresh_cells(self) -> None:
+        """Redessine les cellules (tags ou extensions modifiés), sélection conservée."""
+        items = [self.store.get_item(i) for i in range(self.store.get_n_items())]
+        selected = {it.path for it in self.get_selected_items()}
+        self._suppress = True
+        try:
+            self.store.splice(0, len(items), items)
+            for idx in range(self.model.get_n_items()):
+                if self.model.get_item(idx).path in selected:
+                    self.selection.select_item(idx, False)
+        finally:
+            self._suppress = False
+
+
+# ---------------------------------------------------------------------------
+# Icônes
+# ---------------------------------------------------------------------------
+
+class IconGridView(ItemsView):
+    def __init__(self, *args: object, icon_size: int = 64, **kwargs: object) -> None:
+        self._icon_size = icon_size
+        super().__init__(*args, **kwargs)
+
+    def create_view(self) -> Gtk.Widget:
+        grid = Gtk.GridView(model=self.selection, factory=self._make_factory(), max_columns=30, min_columns=1, enable_rubberband=True)
+        grid.add_css_class("icon-grid")
+        grid.set_valign(Gtk.Align.FILL)
+        return grid
+
+    def set_icon_size(self, size: int) -> None:
+        if size != self._icon_size:
+            self._icon_size = size
+            self.view.set_factory(self._make_factory())
+
+    def _make_factory(self) -> Gtk.SignalListItemFactory:
+        size = self._icon_size
+        factory = Gtk.SignalListItemFactory()
+
+        def setup(_f: object, li: Gtk.ListItem) -> None:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, valign=Gtk.Align.START, halign=Gtk.Align.CENTER)
+            box.set_size_request(max(118, size + 44), -1)
+            frame = Gtk.Box(halign=Gtk.Align.CENTER)
+            frame.add_css_class("icon-frame")
+            box.thumb = ThumbImage(size)
+            frame.append(box.thumb)
+            row = Gtk.Box(spacing=4, halign=Gtk.Align.CENTER)
+            box.dots = tag_dots([])
+            box.label = Gtk.Label(wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=2, ellipsize=Pango.EllipsizeMode.MIDDLE,
+                                  justify=Gtk.Justification.CENTER, max_width_chars=max(13, size // 6))
+            attrs = Pango.AttrList()
+            attrs.insert(Pango.attr_insert_hyphens_new(False))
+            box.label.set_attributes(attrs)
+            box.label.add_css_class("icon-label")
+            row.append(box.dots)
+            row.append(box.label)
+            box.append(frame)
+            box.append(row)
+            self.equip_cell(box, li)
+            li.set_child(box)
+
+        def bind(_f: object, li: Gtk.ListItem) -> None:
+            item, box = li.get_item(), li.get_child()
+            box.thumb.show_item(item)
+            box.label.set_text(display_name(item))
+            box.set_tooltip_text(display_text(item.name))
+            fill_tag_dots(box.dots, item.tags)
+            _style_entry(box, item)
+
+        factory.connect("setup", setup)
+        factory.connect("bind", bind)
+        factory.connect("unbind", lambda _f, li: li.get_child().thumb.clear())
+        return factory
+
+
+# ---------------------------------------------------------------------------
+# Liste
+# ---------------------------------------------------------------------------
+
+class FileListView(ItemsView):
+    # (identifiant de tri, titre, largeur, alignement, texte)
+    COLUMNS = (
+        ("mtime", "Date de modification", 160, 0.0, lambda it: format_mtime(it.mtime) if it.mtime else "—"),
+        ("size", "Taille", 90, 1.0, lambda it: "—" if it.is_dir else format_size(it.size)),
+        ("kind", "Type", 170, 0.0, kind_label),
+    )
+
+    def __init__(self, *args: object, on_sort: Callable[[str, bool], None], **kwargs: object) -> None:
+        self._on_sort = on_sort
+        self._columns: dict[str, Gtk.ColumnViewColumn] = {}
+        self._syncing_sort = False
+        super().__init__(*args, **kwargs)
+
+    def create_view(self) -> Gtk.Widget:
+        cv = Gtk.ColumnView(model=self.selection, enable_rubberband=True)
+        cv.add_css_class("finder-column-view")
+
+        name_factory = Gtk.SignalListItemFactory()
+        name_factory.connect("setup", self._setup_name)
+        name_factory.connect("bind", self._bind_name)
+        self._add_column(cv, "name", "Nom", name_factory, None)
+        for key, title, width, xalign, text in self.COLUMNS:
+            factory = Gtk.SignalListItemFactory()
+            factory.connect("setup", self._setup_text, xalign)
+            factory.connect("bind", lambda _f, li, fn=text: li.get_child().set_text(fn(li.get_item())))
+            self._add_column(cv, key, title, factory, width)
+
+        # Le tri réel est fait par arrange_items() : cliquer un en-tête change le réglage
+        cv.get_sorter().connect("changed", self._on_header_sort)
+        return cv
+
+    def _add_column(self, cv: Gtk.ColumnView, key: str, title: str, factory: Gtk.ListItemFactory, width: Optional[int]) -> None:
+        col = Gtk.ColumnViewColumn(title=title, factory=factory, resizable=True, expand=width is None)
+        if width is not None:
+            col.set_fixed_width(width)
+        col.set_sorter(Gtk.CustomSorter.new(lambda _a, _b, _u: 0, None))
+        self._columns[key] = col
+        cv.append_column(col)
+
+    def _on_header_sort(self, sorter: Gtk.ColumnViewSorter, _change: object) -> None:
+        if self._syncing_sort:
+            return
+        col = sorter.get_primary_sort_column()
+        for key, candidate in self._columns.items():
+            if candidate == col:
+                desc = sorter.get_primary_sort_order() == Gtk.SortType.DESCENDING
+                GLib.idle_add(self._on_sort, key, desc)
+
+    def show_sort(self, key: str, descending: bool) -> None:
+        """Place la flèche de tri sur la colonne correspondant au réglage."""
+        self._syncing_sort = True
+        try:
+            self.view.sort_by_column(self._columns.get(key), Gtk.SortType.DESCENDING if descending else Gtk.SortType.ASCENDING)
+        finally:
+            self._syncing_sort = False
+
+    def set_grouped(self, grouped: bool) -> None:
+        if not hasattr(self.view, "set_header_factory"):  # GTK < 4.12
+            return
+        self.model.set_section_sorter(_group_sorter() if grouped else None)
+        self.view.set_header_factory(_group_header_factory() if grouped else None)
+
+    def _setup_name(self, _f: object, li: Gtk.ListItem) -> None:
+        box = Gtk.Box(spacing=7)
+        box.thumb = ThumbImage(18, framed=False)
+        box.label = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE, hexpand=True)
+        box.dots = tag_dots([])
+        for child in (box.thumb, box.label, box.dots):
+            box.append(child)
+        self.equip_cell(box, li)
+        li.set_child(box)
+
+    def _bind_name(self, _f: object, li: Gtk.ListItem) -> None:
+        item, box = li.get_item(), li.get_child()
+        box.thumb.show_item(item)
+        box.label.set_text(display_name(item))
+        fill_tag_dots(box.dots, item.tags)
+        _style_entry(box, item)
+
+    def _setup_text(self, _f: object, li: Gtk.ListItem, xalign: float) -> None:
+        label = Gtk.Label(xalign=xalign, ellipsize=Pango.EllipsizeMode.END)
+        label.add_css_class("meta-dim")
+        self.equip_cell(label, li)
+        li.set_child(label)
+
+
+# ---------------------------------------------------------------------------
+# Colonnes
+# ---------------------------------------------------------------------------
+
+class MillerColumn(ItemsView):
+    """Une colonne ; la sélection y est simple, comme la navigation qu'elle pilote."""
 
     def __init__(
         self,
@@ -102,556 +530,191 @@ class MillerColumn(Gtk.ScrolledWindow):
         on_select: Callable[[int, Optional[FileItem]], None],
         on_activate: Callable[[FileItem], None],
         on_right_click: Callable[[Gtk.Widget, float, float, Optional[FileItem], str], None],
-        on_drop_paths: Callable[[list[str], str, bool], None],
+        on_drop_paths: DropCallback,
+        get_dir: Callable[[], Optional[str]],
+        width: int = 235,
     ) -> None:
-        super().__init__(vexpand=True)
-        self.add_css_class("miller-column")
-        self.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.set_min_content_width(235)
-        self.set_size_request(235, -1)
-
         self.dir_path = dir_path
         self.col_index = col_index
-        self._suppress_select = False
-        self._on_select = on_select
-        self._on_activate = on_activate
-        self._on_right_click = on_right_click
-        self._on_drop_paths = on_drop_paths
+        super().__init__(
+            on_selection_change=lambda items: on_select(col_index, items[0] if items else None),
+            on_activate=on_activate,
+            on_right_click=lambda w, x, y, it: on_right_click(w, x, y, it, dir_path),
+            on_drop_paths=on_drop_paths,
+            get_dir=get_dir,
+            single=True,
+        )
+        self.add_css_class("miller-column")
+        self.set_hexpand(False)
+        self.set_size_request(width, -1)
 
-        self.store = Gio.ListStore.new(FileItem)
-        self.selection = Gtk.SingleSelection.new(self.store)
-        self.selection.set_autoselect(False)
-        self.selection.set_can_unselect(True)
-        self.selection.connect("selection-changed", self._handle_selection_changed)
-
+    def create_view(self) -> Gtk.Widget:
         factory = Gtk.SignalListItemFactory()
-        factory.connect("setup", self._on_setup_row)
-        factory.connect("bind", self._on_bind_row)
+        factory.connect("setup", self._setup)
+        factory.connect("bind", self._bind)
+        view = Gtk.ListView(model=self.selection, factory=factory)
+        view.add_css_class("miller-list-view")
+        return view
 
-        self.list_view = Gtk.ListView.new(self.selection, factory)
-        self.list_view.add_css_class("miller-list-view")
-        self.list_view.set_single_click_activate(False)
-        self.list_view.connect("activate", self._handle_activate)
+    def wrap_view(self, view: Gtk.Widget) -> Gtk.Widget:
+        return Gtk.ScrolledWindow(child=view, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
 
-        # Stack interne : chargement / liste / vide / erreur
-        self._stack = Gtk.Stack(vexpand=True, hexpand=True)
-
-        loading_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
-        spinner = Gtk.Spinner()
-        spinner.start()
-        loading_lbl = Gtk.Label(label="Chargement…")
-        loading_lbl.add_css_class("empty-state-label")
-        loading_box.append(spinner)
-        loading_box.append(loading_lbl)
-        self._stack.add_named(loading_box, "loading")
-
-        self._stack.add_named(self.list_view, "list")
-
-        self._empty_label = Gtk.Label(label="Dossier vide", wrap=True)
-        self._empty_label.add_css_class("empty-state-label")
-        self._empty_label.set_valign(Gtk.Align.CENTER)
-        self._stack.add_named(self._empty_label, "empty")
-
-        self._error_label = Gtk.Label(label="", wrap=True)
-        self._error_label.add_css_class("permission-error-label")
-        self._error_label.set_valign(Gtk.Align.CENTER)
-        self._error_label.set_margin_start(12)
-        self._error_label.set_margin_end(12)
-        self._stack.add_named(self._error_label, "error")
-
-        self._stack.set_visible_child_name("loading")
-        self.set_child(self._stack)
-
-        # Clic droit sur le fond de la colonne
-        bg_click = Gtk.GestureClick(button=3)
-        bg_click.connect(
-            "pressed",
-            lambda g, _n, x, y: (
-                g.set_state(Gtk.EventSequenceState.CLAIMED),
-                self._on_right_click(self, x, y, None, self.dir_path),
-            ),
-        )
-        self.add_controller(bg_click)
-
-        # Dépôt glisser-déposer sur la colonne
-        attach_drop_target(self, lambda paths, is_move: self._on_drop_paths(paths, self.dir_path, is_move))
-
-    def _on_setup_row(self, _factory: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        box.add_css_class("miller-row-box")
-
-        icon = Gtk.Image()
-        icon.set_pixel_size(16)
-        box.append(icon)
-
-        name_lbl = Gtk.Label(xalign=0, hexpand=True)
-        name_lbl.add_css_class("miller-row-name")
-        name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        box.append(name_lbl)
-
-        chev = Gtk.Image.new_from_icon_name("pan-end-symbolic")
-        chev.add_css_class("miller-row-chevron")
-        chev.set_pixel_size(14)
-        box.append(chev)
-
-        box._icon = icon  # type: ignore[attr-defined]
-        box._name_lbl = name_lbl  # type: ignore[attr-defined]
-        box._chev = chev  # type: ignore[attr-defined]
-        box._list_item = list_item  # type: ignore[attr-defined]
-
-        _attach_row_gestures(
-            box,
-            get_item=lambda li=list_item: li.get_item(),
-            on_right_click=self._on_row_right_click,
-        )
-        _attach_drag_source(
-            box,
-            get_paths=lambda li=list_item: [li.get_item().path] if li.get_item() is not None else [],
-        )
-        list_item.set_child(box)
-
-    def _on_bind_row(self, _factory: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
-        item: Optional[FileItem] = list_item.get_item()
-        box = list_item.get_child()
-        if item is None or box is None:
+    def set_grouped(self, grouped: bool) -> None:
+        if not hasattr(self.view, "set_header_factory"):
             return
-        box._icon.set_from_gicon(item.icon)  # type: ignore[attr-defined]
-        box._name_lbl.set_text(item.name)  # type: ignore[attr-defined]
-        box._chev.set_visible(item.is_dir)  # type: ignore[attr-defined]
-        if item.is_hidden:
-            box.add_css_class("hidden-entry")
-        else:
-            box.remove_css_class("hidden-entry")
+        self.model.set_section_sorter(_group_sorter() if grouped else None)
+        self.view.set_header_factory(_group_header_factory() if grouped else None)
 
-    def _on_row_right_click(
-        self,
-        _gesture: Gtk.GestureClick,
-        widget: Gtk.Widget,
-        x: float,
-        y: float,
-        item: Optional[FileItem],
-    ) -> None:
-        if item is not None:
-            idx = self._find_index(item.path)
-            if idx >= 0:
-                self.select_index_silently(idx)
-        self._on_right_click(widget, x, y, item, self.dir_path)
+    def _setup(self, _f: object, li: Gtk.ListItem) -> None:
+        box = Gtk.Box(spacing=7)
+        box.thumb = ThumbImage(18, framed=False)
+        box.label = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        box.dots = tag_dots([])
+        box.chevron = Gtk.Image(icon_name="go-next-symbolic", pixel_size=10)
+        box.chevron.add_css_class("miller-row-chevron")
+        for child in (box.thumb, box.label, box.dots, box.chevron):
+            box.append(child)
+        self.equip_cell(box, li)
+        li.set_child(box)
 
-    def _handle_selection_changed(self, _sel: Gtk.SingleSelection, _pos: int, _n: int) -> None:
-        if self._suppress_select:
+    def _bind(self, _f: object, li: Gtk.ListItem) -> None:
+        item, box = li.get_item(), li.get_child()
+        box.thumb.show_item(item)
+        box.label.set_text(display_name(item))
+        box.chevron.set_visible(item.is_dir)
+        fill_tag_dots(box.dots, item.tags)
+        _style_entry(box, item)
+
+
+# ---------------------------------------------------------------------------
+# Galerie
+# ---------------------------------------------------------------------------
+
+class GalleryView(ItemsView):
+    """Grand aperçu de l'élément sélectionné, au-dessus d'une bande de vignettes."""
+
+    def create_view(self) -> Gtk.Widget:
+        factory = Gtk.SignalListItemFactory()
+
+        def setup(_f: object, li: Gtk.ListItem) -> None:
+            thumb = ThumbImage(56)
+            self.equip_cell(thumb, li)
+            li.set_child(thumb)
+
+        factory.connect("setup", setup)
+        factory.connect("bind", lambda _f, li: (li.get_child().show_item(li.get_item()), _style_entry(li.get_child(), li.get_item())))
+        factory.connect("unbind", lambda _f, li: li.get_child().clear())
+        view = Gtk.ListView(model=self.selection, factory=factory, orientation=Gtk.Orientation.HORIZONTAL)
+        view.add_css_class("gallery-strip")
+        self.selection.connect("selection-changed", lambda *_a: self._update_stage())
+        return view
+
+    def wrap_view(self, view: Gtk.Widget) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, vexpand=True)
+        stage.add_css_class("gallery-stage")
+        self._stage_icon = Gtk.Image(pixel_size=220, vexpand=True)
+        self._stage_picture = Gtk.Picture(vexpand=True, hexpand=True, can_shrink=True)
+        self._stage_name = Gtk.Label(ellipsize=Pango.EllipsizeMode.MIDDLE)
+        self._stage_name.add_css_class("preview-filename")
+        self._stage_meta = Gtk.Label()
+        self._stage_meta.add_css_class("meta-dim")
+        for child in (self._stage_icon, self._stage_picture, self._stage_name, self._stage_meta):
+            stage.append(child)
+        box.append(stage)
+        strip = Gtk.ScrolledWindow(child=view, vscrollbar_policy=Gtk.PolicyType.NEVER, min_content_height=88)
+        strip.add_css_class("gallery-strip-area")
+        box.append(strip)
+        self._stage_path: Optional[str] = None
+        return box
+
+    def _update_stage(self) -> None:
+        items = self.get_selected_items()
+        if not items:
             return
-        item: Optional[FileItem] = self.selection.get_selected_item()
-        self._on_select(self.col_index, item)
+        item = items[0]
+        self._stage_path = item.path
+        self._stage_icon.set_from_gicon(item.icon)
+        self._stage_icon.set_visible(True)
+        self._stage_picture.set_visible(False)
+        self._stage_name.set_text(display_name(item))
+        self._stage_meta.set_text(kind_label(item) if item.is_dir else f"{kind_label(item)} — {format_size(item.size)}")
 
-    def _handle_activate(self, _lv: Gtk.ListView, position: int) -> None:
-        item: Optional[FileItem] = self.store.get_item(position)
-        if item is not None:
-            self._on_activate(item)
+        def ready(texture: Optional[Gdk.Texture], path: str = item.path) -> None:
+            if texture is not None and path == self._stage_path:
+                self._stage_picture.set_paintable(texture)
+                self._stage_picture.set_visible(True)
+                self._stage_icon.set_visible(False)
 
-    def _find_index(self, path: str) -> int:
-        target = normalize_location(path)
-        for idx in range(self.store.get_n_items()):
-            it: FileItem = self.store.get_item(idx)
-            if normalize_location(it.path) == target:
-                return idx
-        return -1
+        thumbnails.request(item, 1200, ready)
 
-    def select_index_silently(self, idx: int) -> None:
-        self._suppress_select = True
-        try:
-            self.selection.set_selected(idx)
-        finally:
-            self._suppress_select = False
-
-    def select_path_silently(self, path: str) -> Optional[FileItem]:
-        idx = self._find_index(path)
-        if idx >= 0:
-            self.select_index_silently(idx)
-            return self.store.get_item(idx)
-        return None
-
-    def set_entries(
-        self,
-        items: list[FileItem],
-        error: Optional[str] = None,
-        empty_text: str = "Dossier vide",
-    ) -> None:
-        self._suppress_select = True
-        try:
-            self.store.remove_all()
-            if error:
-                self._error_label.set_text(error)
-                self._stack.set_visible_child_name("error")
-                return
-            if not items:
-                self._empty_label.set_text(empty_text)
-                self._stack.set_visible_child_name("empty")
-                return
-            self.store.splice(0, 0, items)
-            self.selection.unselect_all()
-            self._stack.set_visible_child_name("list")
-        finally:
-            self._suppress_select = False
-
-    def get_selected_item(self) -> Optional[FileItem]:
-        return self.selection.get_selected_item()
-
-    def move_selection(self, delta: int) -> None:
-        count = self.store.get_n_items()
-        if count == 0:
-            return
-        cur = self.selection.get_selected()
-        if cur == Gtk.INVALID_LIST_POSITION:
-            nxt = 0 if delta > 0 else count - 1
-        else:
-            nxt = max(0, min(count - 1, cur + delta))
-        self.selection.set_selected(nxt)
-        self.list_view.scroll_to(nxt, Gtk.ListScrollFlags.FOCUS, None)
+    def set_entries(self, items: list[FileItem], error: Optional[str] = None, empty_text: str = "Dossier vide") -> None:
+        super().set_entries(items, error, empty_text)
+        # Comme macOS, la galerie montre toujours un élément
+        if items and not error:
+            self.selection.select_item(0, True)
 
 
-class FileListView(Gtk.Box):
-    """Vue liste triable par colonne avec sélection multiple (Gtk.ColumnView)."""
+# ---------------------------------------------------------------------------
+# Panneau d'aperçu
+# ---------------------------------------------------------------------------
 
-    def __init__(
-        self,
-        on_selection_change: Callable[[list[FileItem]], None],
-        on_activate: Callable[[FileItem], None],
-        on_right_click: Callable[[Gtk.Widget, float, float, Optional[FileItem]], None],
-        on_drop_paths: Callable[[list[str], bool], None],
-    ) -> None:
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
-        self._on_selection_change = on_selection_change
-        self._on_activate = on_activate
-        self._on_right_click = on_right_click
-        self._on_drop_paths = on_drop_paths
-        self._suppress_select = False
+class MetadataPreviewPanel(Gtk.ScrolledWindow):
+    """Aperçu et métadonnées de l'élément sélectionné."""
 
-        self.store = Gio.ListStore.new(FileItem)
-        self.sort_model = Gtk.SortListModel.new(self.store, None)
-        self.selection = Gtk.MultiSelection.new(self.sort_model)
-        self.selection.connect("selection-changed", self._handle_selection_changed)
-
-        self.column_view = Gtk.ColumnView.new(self.selection)
-        self.column_view.add_css_class("finder-column-view")
-        self.column_view.set_single_click_activate(False)
-        self.column_view.set_show_row_separators(False)
-        self.column_view.set_show_column_separators(False)
-        self.column_view.connect("activate", self._handle_activate)
-
-        self._build_columns()
-        self.sort_model.set_sorter(self.column_view.get_sorter())
-
-        self._stack = Gtk.Stack(vexpand=True, hexpand=True)
-
-        loading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
-        sp = Gtk.Spinner()
-        sp.start()
-        loading.append(sp)
-        loading_lbl = Gtk.Label(label="Chargement…")
-        loading_lbl.add_css_class("empty-state-label")
-        loading.append(loading_lbl)
-        self._stack.add_named(loading, "loading")
-
-        scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
-        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        scroll.set_child(self.column_view)
-        self._stack.add_named(scroll, "list")
-
-        self._empty_label = Gtk.Label(label="Dossier vide")
-        self._empty_label.add_css_class("empty-state-label")
-        self._empty_label.set_valign(Gtk.Align.CENTER)
-        self._stack.add_named(self._empty_label, "empty")
-
-        self._error_label = Gtk.Label(label="", wrap=True)
-        self._error_label.add_css_class("permission-error-label")
-        self._error_label.set_valign(Gtk.Align.CENTER)
-        self._stack.add_named(self._error_label, "error")
-
-        self._stack.set_visible_child_name("loading")
-        self.append(self._stack)
-
-        # Clic droit sur le fond
-        bg_click = Gtk.GestureClick(button=3)
-        bg_click.connect(
-            "pressed",
-            lambda g, _n, x, y: (
-                g.set_state(Gtk.EventSequenceState.CLAIMED),
-                self._on_right_click(scroll, x, y, None),
-            ),
-        )
-        scroll.add_controller(bg_click)
-
-        attach_drop_target(self, self._on_drop_paths)
-
-    def _build_columns(self) -> None:
-        # Colonne Nom
-        name_factory = Gtk.SignalListItemFactory()
-        name_factory.connect("setup", self._setup_name_cell)
-        name_factory.connect("bind", self._bind_name_cell)
-        name_col = Gtk.ColumnViewColumn.new("Nom", name_factory)
-        name_col.set_expand(True)
-        name_col.set_resizable(True)
-        name_sorter = Gtk.CustomSorter.new(
-            lambda a, b, _u: (
-                (-1 if a.is_dir and not b.is_dir else (1 if b.is_dir and not a.is_dir else 0))
-                or ((a.name.lower() > b.name.lower()) - (a.name.lower() < b.name.lower()))
-            ),
-            None,
-        )
-        name_col.set_sorter(name_sorter)
-        self.column_view.append_column(name_col)
-
-        # Colonne Modifié
-        mod_factory = Gtk.SignalListItemFactory()
-        mod_factory.connect("setup", self._setup_text_cell)
-        mod_factory.connect("bind", lambda _f, li: self._bind_meta(li, format_mtime(li.get_item().mtime) if li.get_item() and li.get_item().mtime else "—"))
-        mod_col = Gtk.ColumnViewColumn.new("Modifié", mod_factory)
-        mod_col.set_fixed_width(155)
-        mod_col.set_resizable(True)
-        mod_col.set_sorter(
-            Gtk.CustomSorter.new(
-                lambda a, b, _u: (a.mtime > b.mtime) - (a.mtime < b.mtime),
-                None,
-            )
-        )
-        self.column_view.append_column(mod_col)
-
-        # Colonne Taille
-        size_factory = Gtk.SignalListItemFactory()
-        size_factory.connect("setup", lambda _f, li: self._setup_text_cell(_f, li, xalign=1.0))
-        size_factory.connect(
-            "bind",
-            lambda _f, li: self._bind_meta(
-                li,
-                "—" if (li.get_item() and li.get_item().is_dir) else (format_size(li.get_item().size) if li.get_item() else ""),
-            ),
-        )
-        size_col = Gtk.ColumnViewColumn.new("Taille", size_factory)
-        size_col.set_fixed_width(105)
-        size_col.set_resizable(True)
-        size_col.set_sorter(
-            Gtk.CustomSorter.new(
-                lambda a, b, _u: (a.size > b.size) - (a.size < b.size),
-                None,
-            )
-        )
-        self.column_view.append_column(size_col)
-
-        # Colonne Type
-        type_factory = Gtk.SignalListItemFactory()
-        type_factory.connect("setup", self._setup_text_cell)
-        type_factory.connect(
-            "bind",
-            lambda _f, li: self._bind_meta(
-                li,
-                "Dossier" if (li.get_item() and li.get_item().is_dir) else (li.get_item().mime_type.split("/")[-1] if li.get_item() else ""),
-            ),
-        )
-        type_col = Gtk.ColumnViewColumn.new("Type", type_factory)
-        type_col.set_fixed_width(140)
-        type_col.set_resizable(True)
-        type_col.set_sorter(
-            Gtk.CustomSorter.new(
-                lambda a, b, _u: (a.mime_type > b.mime_type) - (a.mime_type < b.mime_type),
-                None,
-            )
-        )
-        self.column_view.append_column(type_col)
-
-    def _setup_name_cell(self, _factory: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        icon = Gtk.Image()
-        icon.set_pixel_size(18)
-        lbl = Gtk.Label(xalign=0, hexpand=True)
-        lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        box.append(icon)
-        box.append(lbl)
-        box._icon = icon  # type: ignore[attr-defined]
-        box._lbl = lbl  # type: ignore[attr-defined]
-
-        _attach_row_gestures(
-            box,
-            get_item=lambda li=list_item: li.get_item(),
-            on_right_click=self._on_cell_right_click,
-        )
-        _attach_drag_source(
-            box,
-            get_paths=lambda li=list_item: self._drag_paths_for(li.get_item()),
-        )
-        list_item.set_child(box)
-
-    def _bind_name_cell(self, _factory: Gtk.SignalListItemFactory, list_item: Gtk.ListItem) -> None:
-        item: Optional[FileItem] = list_item.get_item()
-        box = list_item.get_child()
-        if item is None or box is None:
-            return
-        box._icon.set_from_gicon(item.icon)  # type: ignore[attr-defined]
-        box._lbl.set_text(item.name)  # type: ignore[attr-defined]
-        if item.is_hidden:
-            box.add_css_class("hidden-entry")
-        else:
-            box.remove_css_class("hidden-entry")
-
-    def _setup_text_cell(
-        self,
-        _factory: Gtk.SignalListItemFactory,
-        list_item: Gtk.ListItem,
-        xalign: float = 0.0,
-    ) -> None:
-        lbl = Gtk.Label(xalign=xalign)
-        lbl.add_css_class("meta-dim")
-        lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        _attach_row_gestures(
-            lbl,
-            get_item=lambda li=list_item: li.get_item(),
-            on_right_click=self._on_cell_right_click,
-        )
-        list_item.set_child(lbl)
-
-    def _bind_meta(self, list_item: Gtk.ListItem, text: str) -> None:
-        lbl = list_item.get_child()
-        if isinstance(lbl, Gtk.Label):
-            lbl.set_text(text)
-
-    def _drag_paths_for(self, item: Optional[FileItem]) -> list[str]:
-        selected = self.get_selected_items()
-        if item is not None and item not in selected:
-            return [item.path]
-        return [it.path for it in selected]
-
-    def _on_cell_right_click(
-        self,
-        _gesture: Gtk.GestureClick,
-        widget: Gtk.Widget,
-        x: float,
-        y: float,
-        item: Optional[FileItem],
-    ) -> None:
-        if item is not None and item not in self.get_selected_items():
-            pos = self._find_sorted_index(item.path)
-            if pos >= 0:
-                self.selection.select_item(pos, True)
-        self._on_right_click(widget, x, y, item)
-
-    def _find_sorted_index(self, path: str) -> int:
-        target = normalize_location(path)
-        for idx in range(self.sort_model.get_n_items()):
-            it: FileItem = self.sort_model.get_item(idx)
-            if normalize_location(it.path) == target:
-                return idx
-        return -1
-
-    def _handle_selection_changed(self, _sel: Gtk.MultiSelection, _pos: int, _n: int) -> None:
-        if self._suppress_select:
-            return
-        self._on_selection_change(self.get_selected_items())
-
-    def _handle_activate(self, _cv: Gtk.ColumnView, position: int) -> None:
-        item: Optional[FileItem] = self.sort_model.get_item(position)
-        if item is not None:
-            self._on_activate(item)
-
-    def get_selected_items(self) -> list[FileItem]:
-        bitset = self.selection.get_selection()
-        items: list[FileItem] = []
-        valid, iterator, pos = Gtk.BitsetIter.init_first(bitset)
-        while valid:
-            it = self.sort_model.get_item(pos)
-            if it is not None:
-                items.append(it)
-            valid, pos = iterator.next()
-        return items
-
-    def select_path_silently(self, path: str) -> Optional[FileItem]:
-        idx = self._find_sorted_index(path)
-        if idx >= 0:
-            self._suppress_select = True
-            try:
-                self.selection.select_item(idx, True)
-            finally:
-                self._suppress_select = False
-            return self.sort_model.get_item(idx)
-        return None
-
-    def set_loading(self) -> None:
-        self._stack.set_visible_child_name("loading")
-
-    def set_entries(
-        self,
-        items: list[FileItem],
-        error: Optional[str] = None,
-        empty_text: str = "Dossier vide",
-    ) -> None:
-        self._suppress_select = True
-        try:
-            self.store.remove_all()
-            if error:
-                self._error_label.set_text(error)
-                self._stack.set_visible_child_name("error")
-                return
-            if not items:
-                self._empty_label.set_text(empty_text)
-                self._stack.set_visible_child_name("empty")
-                return
-            self.store.splice(0, 0, items)
-            self.selection.unselect_all()
-            self._stack.set_visible_child_name("list")
-        finally:
-            self._suppress_select = False
-
-
-class MetadataPreviewPanel(Gtk.Box):
-    """Panneau de métadonnées affiché dans la dernière colonne en vue Miller."""
-
-    def __init__(
-        self,
-        item: FileItem,
-        on_quicklook: Callable[[str], None],
-        on_open: Callable[[str], None],
-    ) -> None:
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        self.add_css_class("preview-column")
+    def __init__(self, item: FileItem, on_quicklook: Callable[[str], None], on_info: Callable[[FileItem], None]) -> None:
+        super().__init__(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
         self.set_size_request(270, -1)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.add_css_class("preview-column")
+        self.set_child(box)
 
-        icon = Gtk.Image.new_from_gicon(item.icon)
-        icon.set_pixel_size(72)
-        icon.set_halign(Gtk.Align.CENTER)
-        icon.set_margin_top(12)
-        self.append(icon)
+        thumb = ThumbImage(200)
+        thumb.show_item(item)
+        box.append(thumb)
 
-        name_lbl = Gtk.Label(label=item.name, wrap=True, justify=Gtk.Justification.CENTER)
-        name_lbl.add_css_class("preview-filename")
-        self.append(name_lbl)
+        name = Gtk.Label(label=display_text(item.name), wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, xalign=0, margin_top=8)
+        name.add_css_class("preview-filename")
+        box.append(name)
+        kind = kind_label(item)
+        subtitle = Gtk.Label(label=kind if item.is_dir else f"{kind} — {format_size(item.size)}", xalign=0, wrap=True)
+        subtitle.add_css_class("meta-dim")
+        box.append(subtitle)
 
-        self.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-
-        grid = Gtk.Grid(column_spacing=12, row_spacing=7)
+        title = Gtk.Label(label="Informations", xalign=0)
+        title.add_css_class("preview-section")
+        box.append(title)
+        grid = Gtk.Grid(column_spacing=12, row_spacing=6)
         rows = [
-            ("Taille", format_size(item.size) if not item.error else item.error),
-            ("Modifié", format_mtime(item.mtime) if item.mtime else "—"),
-            ("Type MIME", item.mime_type),
+            ("Création", format_mtime(item.created) if item.created else "—"),
+            ("Modification", format_mtime(item.mtime) if item.mtime else "—"),
             ("Permissions", format_permissions(item.mode) if item.mode else "—"),
         ]
-        for idx, (k, v) in enumerate(rows):
-            kl = Gtk.Label(label=k, xalign=1)
-            kl.add_css_class("preview-key")
-            vl = Gtk.Label(label=v, xalign=0, wrap=True)
-            vl.add_css_class("preview-val")
-            vl.set_selectable(True)
-            grid.attach(kl, 0, idx, 1, 1)
-            grid.attach(vl, 1, idx, 1, 1)
-        self.append(grid)
+        for idx, (key, value) in enumerate(rows):
+            key_label = Gtk.Label(label=key, xalign=0)
+            key_label.add_css_class("preview-key")
+            value_label = Gtk.Label(label=value, xalign=1, hexpand=True, selectable=True, can_focus=False)
+            value_label.add_css_class("preview-val")
+            grid.attach(key_label, 0, idx, 1, 1)
+            grid.attach(value_label, 1, idx, 1, 1)
+        box.append(grid)
 
-        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.CENTER)
-        actions.set_margin_top(14)
+        if item.tags:
+            tags_title = Gtk.Label(label="Tags", xalign=0)
+            tags_title.add_css_class("preview-section")
+            box.append(tags_title)
+            for tag in item.tags:
+                row = Gtk.Box(spacing=6)
+                row.append(tag_dots([tag]))
+                row.append(Gtk.Label(label=tag, xalign=0))
+                box.append(row)
 
-        ql_btn = Gtk.Button(label="Aperçu")
-        ql_btn.set_tooltip_text("Ouvrir Quick Look (Espace)")
-        ql_btn.connect("clicked", lambda _b, p=item.path: on_quicklook(p))
-        actions.append(ql_btn)
-
-        open_btn = Gtk.Button(label="Ouvrir")
-        open_btn.set_tooltip_text("Ouvrir avec l'application par défaut")
-        open_btn.connect("clicked", lambda _b, p=item.path: on_open(p))
-        actions.append(open_btn)
-        self.append(actions)
+        actions = Gtk.Box(spacing=8, margin_top=10)
+        for label, tip, handler in (
+            ("Coup d'œil", "Espace", lambda _b: on_quicklook(item.path)),
+            ("Plus d'infos", "Ctrl+I", lambda _b: on_info(item)),
+        ):
+            btn = Gtk.Button(label=label, tooltip_text=tip)
+            btn.connect("clicked", handler)
+            actions.append(btn)
+        box.append(actions)

@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import gi
 
@@ -26,6 +26,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
 
+from finder_dialogs import window_controls
 from file_ops import (
     format_mtime,
     format_permissions,
@@ -51,7 +52,7 @@ TEXT_EXTENSIONS = {
 class QuickLookWindow(Gtk.Window):
     """Fenêtre flottante d'aperçu rapide centrée sur la fenêtre Finder parente."""
 
-    def __init__(self, parent: Optional[Gtk.Window] = None, dark_theme: bool = False) -> None:
+    def __init__(self, parent: Optional[Gtk.Window] = None, on_navigate: Optional[Callable[[int], None]] = None) -> None:
         super().__init__(
             title="Aperçu rapide",
             transient_for=parent,
@@ -61,8 +62,7 @@ class QuickLookWindow(Gtk.Window):
             destroy_with_parent=True,
         )
         self.add_css_class("quicklook-window")
-        if dark_theme:
-            self.add_css_class("dark-theme")
+        self._on_navigate = on_navigate
 
         self._current_path: Optional[str] = None
         self._load_token = 0
@@ -72,10 +72,10 @@ class QuickLookWindow(Gtk.Window):
         root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.set_child(root)
 
-        # Barre d'en-tête personnalisée
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         header.add_css_class("quicklook-header")
-        root.append(header)
+        header.append(window_controls("close,maximize:"))
+        self.set_titlebar(Gtk.WindowHandle(child=header))
 
         self._title_label = Gtk.Label(label="Aperçu rapide", xalign=0)
         self._title_label.add_css_class("quicklook-title")
@@ -87,7 +87,8 @@ class QuickLookWindow(Gtk.Window):
         self._meta_label.add_css_class("meta-dim")
         header.append(self._meta_label)
 
-        open_btn = Gtk.Button(label="Ouvrir")
+        open_btn = Gtk.Button(label="Ouvrir", valign=Gtk.Align.CENTER)
+        open_btn.add_css_class("push")
         open_btn.set_tooltip_text("Ouvrir avec l'application par défaut")
         open_btn.connect("clicked", self._on_open_clicked)
         header.append(open_btn)
@@ -104,7 +105,7 @@ class QuickLookWindow(Gtk.Window):
         self._content_container.set_margin_end(12)
         root.append(self._content_container)
 
-        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         key_ctrl.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key_ctrl)
 
@@ -113,12 +114,6 @@ class QuickLookWindow(Gtk.Window):
     @property
     def current_path(self) -> Optional[str]:
         return self._current_path
-
-    def set_dark_theme(self, enabled: bool) -> None:
-        if enabled:
-            self.add_css_class("dark-theme")
-        else:
-            self.remove_css_class("dark-theme")
 
     def _cleanup_temp(self) -> None:
         while self._temp_files:
@@ -154,6 +149,11 @@ class QuickLookWindow(Gtk.Window):
     ) -> bool:
         if keyval in (Gdk.KEY_space, Gdk.KEY_Escape):
             self._hide_window()
+            return True
+        # Les flèches parcourent la sélection du Finder, comme sur macOS
+        step = {Gdk.KEY_Down: 1, Gdk.KEY_Right: 1, Gdk.KEY_Up: -1, Gdk.KEY_Left: -1}.get(keyval)
+        if step is not None and self._on_navigate is not None:
+            self._on_navigate(step)
             return True
         return False
 

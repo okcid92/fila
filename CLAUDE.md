@@ -1,0 +1,82 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+Native Python 3 / GTK4 / PyGObject desktop app (no libadwaita) for Kali Linux (Xfce, X11): a macOS-style Finder, Quick Look and Spotlight in one process. UI strings, docstrings, comments and commit messages are in French; keep it that way.
+
+## Commands
+
+```bash
+./setup.sh                                   # apt dependencies (uses sudo) + user .desktop launcher
+python3 main.py                              # Finder + Spotlight ready in the background
+python3 main.py --finder --path ~/Documents
+python3 main.py --spotlight                  # toggles Spotlight; keeps the app resident
+python3 main.py --quit                       # stops the running instance
+
+python3 -m pytest -v
+python3 -m pytest tests/test_file_ops.py::test_split_filename_stem_suffix
+python3 -m compileall -q -x '\.git' .        # the only code check CI runs
+
+bash packaging/build-deb.sh 1.0.0            # -> dist/kali-macos-suite_1.0.0_all.deb
+```
+
+- No linter or formatter is configured.
+- Run pytest as `python3 -m pytest` from the repo root: tests import the root modules directly, and this puts the root on `sys.path`.
+- The app is single-instance (`APP_ID` in `main.py`). If an instance is already running, a new `python3 main.py` only forwards its arguments to it, so run `--quit` first or your code changes won't be loaded.
+
+## Release and packaging
+
+- **Every push to `main` publishes a GitHub release** (`v1.0.<run_number>`) containing the `.deb`. CI does not run pytest, so run it before pushing.
+- `build-deb.sh` ships only root-level `*.py` files, `style.css` and `icons/**/*.svg`. Modules in a subdirectory or other asset files need a change to that script.
+- System dependencies are listed in three places: `setup.sh`, the `Depends`/`Recommends` fields in `build-deb.sh`, and the README. Only Python, PyGObject and GTK4 are hard dependencies; everything else (send2trash, poppler, ffmpeg, git, gvfs, rclone, python3-xlib) is optional and the code must degrade gracefully without it.
+- CI runs `kali-macos-suite --help` without a display, which is why `main()` handles `--help` before starting GTK.
+
+## Architecture
+
+`KaliMacosApp` (`main.py`) owns at most one `FinderWindow` and one `SpotlightWindow` and connects them through constructor callbacks; the two windows never import each other. Closing the Finder quits the app unless it is resident (`--resident` or `--spotlight`).
+
+Layers:
+- **UI**: `finder_window.py` is the Finder controller, with two mixins that use its state: `finder_menus.py` (menu model and context menu) and `finder_integrations.py` (Git, servers, Drive). `finder_views.py` holds the views, which only report events through callbacks; `finder_dialogs.py` the secondary windows (`MacDialog` is the base for every dialog). `quicklook.py` and `spotlight_window.py` are separate windows.
+- **Logic**: `file_model.py` (`FileItem`, enumeration, `arrange_items` for sorting and grouping, undo), `file_ops.py`, `file_extras.py`, `file_tags.py`, `trash_store.py`, `app_settings.py`, `gio_location.py`, `spotlight_index.py`, `calculator.py`. `file_extras.py`, `file_tags.py`, `trash_store.py`, `app_settings.py` and `spotlight_index.py` contain no widget code and are unit tested.
+- **Integrations**: `git_integration.py`, `network_gvfs.py`, `gdrive_rclone.py`, `x11_window.py`.
+
+### Settings, actions and shortcuts
+
+`AppSettings` validates and persists every preference and notifies listeners. Menus, switches and shortcuts only call `settings.set()`; `FinderWindow._on_setting_changed` and `KaliMacosApp._apply_theme` react. A new preference needs an entry in `DEFAULTS` (and `CHOICES` if it is an enum).
+
+Every Finder command is a `win.*` action. The accelerators in `finder_menus.py` are display only: the real key mapping is the table in `FinderWindow._shortcut`, so update both.
+
+### Async pattern
+
+Blocking work is written as a testable `*_sync` function plus an `*_async` wrapper that runs it in a daemon thread and returns to GTK through `GLib.idle_add`. Never touch widgets from a worker thread. Directory listing uses Gio async calls with a `Gio.Cancellable` instead of threads.
+
+Late results are discarded using generation tokens: `_load_token` (Finder and Quick Look), `_search_token` (Spotlight). Any new async load must capture the token and compare it in its callback. Spotlight results also carry their token, and `_run_result` refuses to execute a stale one.
+
+### Finder navigation
+
+`_navigate_to()` changes folder. It calls `_set_location()` (history, title, breadcrumb, tabs, sidebar, monitor, Git, free space) then `_refresh_current_view()`. Selecting a folder in the column view calls `_set_location()` alone and appends a column, so anything that depends on the current folder belongs in `_set_location()`.
+
+All listings go through `_fetch()`, which handles real folders, search results and virtual locations, then sorts and groups. Pass the paths to select to `_refresh_current_view(select=...)`; without it the current selection is kept. `select_paths_silently()` selects without notifying the window. Views are shared between tabs; a `Tab` only stores location, history, view mode and selection.
+
+### Locations: local paths and URIs
+
+A location string is a local path, a remote URI (`sftp://`, `smb://`) or a virtual listing (`recents://`, `tag://Rouge`). Check `_is_local_dir()` before creating, pasting or dropping anything. Use the `gio_location.py` helpers (`normalize_location`, `join_location`, `parent_location`, `to_gfile`) rather than `os.path`: `os.path.abspath` corrupts URIs. `file_ops.py`, Git and directory monitoring only support local paths. Google Drive is a local path, since rclone mounts it through FUSE under `~/.local/share/kali-macos-suite/mounts/<remote>`.
+
+### Safety rules to preserve
+
+- `file_ops.py` never overwrites: existence checks use `path_lexists` (so broken symlinks count), copies get a unique "(copie)" name, moves fail on collision, and a folder can't be copied or moved into itself. Deleting means moving to the trash; only `trash_store.py` deletes permanently, only direct children of the trash folder, and always after a confirmation. `file_extras.py` follows the same no-overwrite rule, and archive extraction must not write outside its destination.
+- Git branches are changed only with `git switch`, never `--force`; subprocesses take argument lists, never `shell=True`.
+- Spotlight `>` commands and system actions always require explicit confirmation. The calculator evaluates a restricted AST, never `eval`.
+- Unknown SSH host keys are never accepted automatically; passwords go only to the system keyring; no OAuth client ID or secret belongs in the repo.
+
+### Theming
+
+`style.css` uses only named colors (`@fg`, `@accent`, `@bg_content`…). `theme.py` defines their light and dark values in a second provider that is reloaded when the appearance or accent changes. Never write a dark variant of a rule; add a color to `PALETTE` instead. Text buttons need the `push` class (use `push_button()`). Custom icons live in `icons/` and are prefixed `kms-`.
+
+### Persistent state
+
+`~/.config/kali-macos-suite/` holds `settings.json`, `favorites.json` (sidebar; entries have `kind` `local` or `remote`), `tags.json` (paths known to have tags; the file attribute is authoritative) and `spotlight_usage.json` (ranking). `AppSettings`, `FavoritesStore`, `TagIndex` and `UsageStore` accept a `path` argument; use it in tests to avoid touching the real files.
+
+### X11
+
+GTK4 can't position windows, so `x11_window.py` finds the Spotlight window by its title and moves it with python3-xlib, on the monitor containing the pointer. Changing the window title breaks this. Without python3-xlib, or outside X11, placement is left to the window manager.

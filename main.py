@@ -22,42 +22,18 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, Gio, GLib, Gtk
+from gi.repository import Gio, Gtk
 
 APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
+import theme
+from app_settings import AppSettings
 from finder_window import FinderWindow
 from spotlight_window import SpotlightWindow
 
 APP_ID = "org.kali.MacosSuite"
-
-
-def _load_css() -> None:
-    """Charge la feuille de style GTK4 personnalisée (style.css)."""
-    css_path = APP_DIR / "style.css"
-    if not css_path.exists():
-        return
-    provider = Gtk.CssProvider()
-    provider.load_from_path(str(css_path))
-    display = Gdk.Display.get_default()
-    if display is not None:
-        Gtk.StyleContext.add_provider_for_display(
-            display,
-            provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
-        )
-
-
-def _detect_dark_theme() -> bool:
-    """Détecte si le thème système GTK préfère le mode sombre."""
-    settings = Gtk.Settings.get_default()
-    if settings is None:
-        return False
-    prefer_dark = settings.get_property("gtk-application-prefer-dark-theme")
-    theme_name = (settings.get_property("gtk-theme-name") or "").lower()
-    return bool(prefer_dark) or "dark" in theme_name
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -105,39 +81,48 @@ class KaliMacosApp(Gtk.Application):
         )
         self._finder: Optional[FinderWindow] = None
         self._spotlight: Optional[SpotlightWindow] = None
-        self._dark_theme = False
-        self._css_loaded = False
+        self._settings = AppSettings()
+        self._system_dark = False
+        self._applying_theme = False
         self._resident = False
         self._holding = False
 
     def do_startup(self) -> None:
         Gtk.Application.do_startup(self)
-        if not self._css_loaded:
-            _load_css()
-            self._css_loaded = True
-        self._dark_theme = _detect_dark_theme()
-
         # Action globale pour quitter proprement (Ctrl+Q)
         quit_action = Gio.SimpleAction.new("quit", None)
         quit_action.connect("activate", lambda _a, _p: self.quit())
         self.add_action(quit_action)
         self.set_accels_for_action("app.quit", ["<Control>q"])
 
-        # Suivre dynamiquement les changements du thème système
-        settings = Gtk.Settings.get_default()
-        if settings is not None:
-            settings.connect("notify::gtk-application-prefer-dark-theme", self._on_system_theme_changed)
-            settings.connect("notify::gtk-theme-name", self._on_system_theme_changed)
+        gtk_settings = Gtk.Settings.get_default()
+        if gtk_settings is not None:
+            self._system_dark = self._detect_dark(gtk_settings)
+            for prop in ("gtk-application-prefer-dark-theme", "gtk-theme-name"):
+                gtk_settings.connect(f"notify::{prop}", self._on_system_theme_changed)
+        self._settings.connect(lambda key, _v: self._apply_theme() if key in ("appearance", "accent") else None)
+        self._apply_theme()
 
-    def _on_system_theme_changed(self, *_args: object) -> None:
-        self._set_dark_theme(_detect_dark_theme())
+    @staticmethod
+    def _detect_dark(gtk_settings: Gtk.Settings) -> bool:
+        """True si le système demande une apparence sombre."""
+        name = (gtk_settings.get_property("gtk-theme-name") or "").lower()
+        return bool(gtk_settings.get_property("gtk-application-prefer-dark-theme")) or "dark" in name
 
-    def _set_dark_theme(self, enabled: bool) -> None:
-        self._dark_theme = enabled
-        if self._finder is not None:
-            self._finder.set_dark_theme(enabled)
-        if self._spotlight is not None:
-            self._spotlight.set_dark_theme(enabled)
+    def _on_system_theme_changed(self, gtk_settings: Gtk.Settings, _pspec: object) -> None:
+        if not self._applying_theme:  # ignorer le changement que l'on vient de faire
+            self._system_dark = self._detect_dark(gtk_settings)
+            self._apply_theme()
+
+    def _apply_theme(self) -> None:
+        choice = self._settings["appearance"]
+        dark = self._system_dark if choice == "auto" else choice == "dark"
+        gtk_settings = Gtk.Settings.get_default()
+        if gtk_settings is not None:
+            self._applying_theme = True
+            gtk_settings.set_property("gtk-application-prefer-dark-theme", dark)
+            self._applying_theme = False
+        theme.apply(dark, self._settings["accent"])
 
     def _set_holding(self, should_hold: bool) -> None:
         if should_hold and not self._holding:
@@ -151,7 +136,6 @@ class KaliMacosApp(Gtk.Application):
         if self._spotlight is None:
             self._spotlight = SpotlightWindow(
                 app=self,
-                dark_theme=self._dark_theme,
                 on_open_folder=self._open_folder_in_finder,
                 on_quit=self.quit,
             )
@@ -161,14 +145,13 @@ class KaliMacosApp(Gtk.Application):
         if self._finder is None:
             self._finder = FinderWindow(
                 app=self,
+                settings=self._settings,
                 initial_path=initial_path,
                 on_toggle_spotlight=self._toggle_spotlight,
-                on_theme_changed=self._set_dark_theme,
-                dark_theme=self._dark_theme,
             )
             self._finder.connect("destroy", self._on_finder_destroyed)
         elif initial_path and os.path.isdir(initial_path):
-            self._finder._navigate_to(initial_path, push_history=True)
+            self._finder._navigate_to(initial_path)
         return self._finder
 
     def _on_finder_destroyed(self, _win: Gtk.Widget) -> None:
@@ -178,7 +161,7 @@ class KaliMacosApp(Gtk.Application):
 
     def _open_folder_in_finder(self, path: str) -> None:
         finder = self._ensure_finder()
-        finder._navigate_to(path, push_history=True)
+        finder._navigate_to(path)
         finder.present()
 
     def _toggle_spotlight(self) -> None:

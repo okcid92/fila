@@ -2,9 +2,9 @@
 
 Application de bureau native **Python 3 / GTK4 / PyGObject** (sans libadwaita) pour **Kali Linux (Xfce / X11)** réunissant :
 
-1. **Finder** : vues virtualisées **Miller Columns** (`Gtk.ListView`) et **Liste triable** (`Gtk.ColumnView`, sélection multiple, glisser-déposer), surveillance `Gio.FileMonitor`, favoris modifiables, barre de chemin éditable (`Ctrl+L`), fichiers cachés (`Ctrl+H`), annulation (`Ctrl+Z`), progression/annulation des copies, « Ouvrir avec… » et **Quick Look** (`Espace`).
-2. **Quick Look** : aperçu asynchrone des **images**, **texte/code** (50 Ko max), **PDF** (`pdftoppm`), **audio/vidéo** (`Gtk.Video`), et fiche métadonnées pour les autres types. Suit la sélection du Finder en direct.
-3. **Spotlight** : lanceur rapide flottant avec **index de fichiers en arrière-plan**, anti-rebond, classement flou pondéré par la fréquence d'usage, sections par catégorie, **calculatrice AST sécurisée**, **conversions d'unités**, **applications récentes**, **actions système avec confirmation**, et **commandes `>` confirmées explicitement**.
+1. **Finder** : quatre vues (**icônes**, **liste**, **colonnes**, **galerie**) avec vignettes, **onglets**, **tags de couleur**, recherche récursive, tri et groupement, corbeille (remettre, vider), fenêtre d'informations, compression et extraction, duplication, alias, renommage par lot, annulation (`Ctrl+Z`), glisser-déposer, serveurs, Google Drive et branches Git.
+2. **Quick Look** (coup d'œil) : aperçu asynchrone des **images**, **texte/code** (50 Ko max), **PDF** (`pdftoppm`), **audio/vidéo** (`Gtk.Video`), et fiche métadonnées pour les autres types. Suit la sélection du Finder en direct.
+3. **Spotlight** : lanceur rapide flottant avec **index de fichiers en arrière-plan**, anti-rebond, classement flou pondéré par la fréquence d'usage, sections par catégorie, **calculatrice AST sécurisée**, **conversions d'unités**, **applications récentes**, **recherche Web**, **actions système avec confirmation**, et **commandes `>` confirmées explicitement**.
 
 ---
 
@@ -13,9 +13,19 @@ Application de bureau native **Python 3 / GTK4 / PyGObject** (sans libadwaita) p
 ```text
 kali-macos-suite/
 ├── main.py                  # Instance unique (HANDLES_COMMAND_LINE), cycle de vie & thème
-├── finder_window.py         # Fenêtre Finder pilotée par Gio.SimpleAction
-├── finder_views.py          # Vues virtualisées (MillerColumn, FileListView, Preview)
-├── file_model.py            # FileItem (GObject), Gio async, FileMonitor, Favorites, Undo
+├── finder_window.py         # Contrôleur du Finder : navigation, onglets, sélection, opérations
+├── finder_views.py          # Vues icônes, liste, colonnes, galerie et panneau d'aperçu
+├── finder_menus.py          # Barre des menus, bouton « … » et menu contextuel
+├── finder_dialogs.py        # Infos, renommage par lot, réglages, confirmations
+├── finder_integrations.py   # Git, serveurs et Google Drive dans le Finder
+├── file_model.py            # FileItem (GObject), Gio async, tri/groupes, Favorites, Undo
+├── file_extras.py           # Archives, alias, renommage par lot, permissions, recherche
+├── file_tags.py             # Tags de couleur (attribut étendu user.xdg.tags)
+├── trash_store.py           # Corbeille freedesktop : remettre, supprimer, vider
+├── app_settings.py          # Réglages persistés (settings.json)
+├── theme.py                 # Palette clair/sombre, couleur d'accent, icônes
+├── thumbnails.py            # Vignettes asynchrones (images, PDF, vidéos)
+├── icons/                   # Dossiers et icônes de barre d'outils de l'application
 ├── file_ops.py              # Opérations fichiers sécurisées (anti-récursion, lexists, lots)
 ├── gio_location.py          # Abstractions Gio.File / URI (local + sftp:// + smb://)
 ├── git_integration.py       # Détection dépôt/branche et bascule via `git switch`
@@ -26,7 +36,7 @@ kali-macos-suite/
 ├── spotlight_window.py      # Interface Spotlight (catégories, confirmations, erreurs)
 ├── spotlight_index.py       # Index fichiers, fuzzy_score, UsageStore, convert_units
 ├── calculator.py            # Calculatrice AST sécurisée (virgule FR, round int, bornes)
-├── style.css                # Design system GTK4 clair/sombre (@define-color)
+├── style.css                # Feuille de style (couleurs nommées, définies par theme.py)
 ├── packaging/build-deb.sh   # Constructeur de paquet Debian (.deb)
 ├── .github/workflows/release.yml # Release automatique GitHub Actions
 ├── kali-macos-suite.desktop # Lanceur bureau Xfce/freedesk
@@ -52,6 +62,7 @@ Paquets Debian/Kali installés par `setup.sh` :
 - `git` (bouton branche + bascule `git switch` dans la barre d'état)
 - `gvfs-backends`, `gvfs-fuse` (montages `sftp://` / `smb://` et accès shell)
 - `rclone`, `fuse3` (montage Google Drive avec client ID OAuth personnel)
+- `ffmpeg` (optionnel, non installé par le script : vignettes des vidéos)
 - `python3-xlib` (centrage de Spotlight dans le tiers supérieur sous X11)
 
 ---
@@ -83,24 +94,44 @@ python3 main.py --quit
 
 ### Finder & Quick Look
 
-| Raccourci                      | Action                                                        |
-| ------------------------------ | ------------------------------------------------------------- |
-| `Espace`                       | Ouvrir / fermer **Quick Look**                                |
-| `↑` / `↓`                      | Naviguer (Quick Look suit la sélection si ouvert)             |
-| `←` / `→`                      | Changer de colonne (vue Miller)                               |
-| `Alt+←` / `Alt+→`              | Historique Précédent / Suivant                                |
-| `Retour arrière`               | Dossier parent                                                |
-| `Ctrl+L`                       | Barre de chemin éditable                                      |
-| `Ctrl+H`                       | Afficher / masquer les fichiers cachés                        |
-| `Ctrl+F`                       | Filtrer le dossier actif                                      |
-| `Ctrl+Z`                       | Annuler la dernière action (renommage, création, déplacement) |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copier / Couper / Coller                                      |
-| `Ctrl+Shift+N`                 | Nouveau dossier                                               |
-| `F2`                           | Renommer                                                      |
-| `Suppr`                        | Mettre à la corbeille                                         |
-| `F5`                           | Actualiser                                                    |
-| `Ctrl+Espace`                  | Basculer Spotlight                                            |
-| `Ctrl+Q`                       | Quitter l'application                                         |
+`Ctrl` remplace la touche `⌘` du Mac.
+
+| Raccourci                            | Action                                                       |
+| ------------------------------------ | ------------------------------------------------------------ |
+| `Ctrl+1` / `2` / `3` / `4`           | Icônes / liste / colonnes / galerie                          |
+| `Espace`                             | Coup d'œil (les flèches passent au fichier suivant)          |
+| `Ctrl+T` / `Ctrl+W` / `Ctrl+Tab`     | Nouvel onglet / fermer / onglet suivant                      |
+| `Alt+←` / `Alt+→`                    | Précédent / suivant                                          |
+| `Ctrl+↑` ou `Retour arrière`         | Dossier parent                                               |
+| `Entrée` ou `Ctrl+↓`                 | Ouvrir (`Entrée` peut renommer, voir Réglages)               |
+| `←` / `→`                            | Changer de colonne (vue en colonnes)                         |
+| `Ctrl+L` ou `Ctrl+Maj+G`             | Aller au dossier                                             |
+| `Ctrl+K`                             | Se connecter à un serveur                                    |
+| `Ctrl+F`                             | Rechercher                                                   |
+| `Ctrl+I`                             | Lire les informations                                        |
+| `Ctrl+D`                             | Dupliquer                                                    |
+| `F2`                                 | Renommer (par lot si plusieurs éléments)                     |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V`       | Copier / couper / coller                                     |
+| `Ctrl+Alt+C`                         | Copier le chemin                                             |
+| `Ctrl+Z`                             | Annuler                                                      |
+| `Suppr` ou `Ctrl+Retour arrière`     | Placer dans la corbeille                                     |
+| `Ctrl+Maj+Retour arrière`            | Vider la corbeille (avec confirmation)                       |
+| `Ctrl+Maj+N` / `Ctrl+Alt+N`          | Nouveau dossier / nouveau dossier avec la sélection          |
+| `Ctrl+H` ou `Ctrl+Maj+.`             | Fichiers cachés                                              |
+| `Ctrl+Alt+S` / `Ctrl+Maj+P`          | Barre latérale / panneau d'aperçu                            |
+| `Ctrl+Maj+H` / `O` / `D` / `F`       | Dossier personnel / Documents / Bureau / Récents             |
+| `Ctrl+,`                             | Réglages (apparence, couleur d'accentuation, options)        |
+| `Ctrl+Espace` / `Ctrl+Q`             | Spotlight / quitter                                          |
+
+### Navigation dans les dossiers (Spotlight)
+
+| Raccourci              | Action                                                                |
+| ---------------------- | --------------------------------------------------------------------- |
+| `Tab` / `→`            | Entrer dans le dossier sélectionné (`→` : curseur en fin de texte)    |
+| `←` / `Retour arrière` | Remonter d'un niveau (champ vide)                                     |
+| `Entrée`               | Entrer dans un dossier ; pendant la navigation, l'ouvrir (Finder)     |
+| `Ctrl+Entrée`          | Ouvrir dans le Finder                                                 |
+| `Échap`                | Quitter la navigation et revenir à la recherche, puis fermer Spotlight |
 
 ### Raccourci global Xfce (`Ctrl+Espace`) pour Spotlight
 
@@ -115,9 +146,18 @@ python3 main.py --quit
 
 ## Limites connues GTK4 / X11 / Xfce (transparence & position Spotlight)
 
-- **Positionnement exact** : GTK4 a supprimé `gtk_window_move()` (utilisé par GTK3). Le placement centré dans le tiers supérieur est donc délégué au gestionnaire de fenêtres (**Xfwm4**). Vous pouvez l'ajuster via **Paramètres** → **Peaufinage des fenêtres** → onglet **Placement** (ou une règle `wmctrl`/`devilspie2` ciblant le titre `Spotlight`).
+- **Positionnement exact** : GTK4 a supprimé `gtk_window_move()` (utilisé par GTK3). Sous X11, l'application place elle-même Spotlight dans le tiers supérieur du moniteur actif grâce à `python3-xlib`. Si ce paquet est absent ou si la session n'est pas X11, le placement est délégué au gestionnaire de fenêtres (sous Xfce : **Paramètres** → **Peaufinage des fenêtres** → onglet **Placement**).
 - **Transparence & ombres** : les coins arrondis et l'ombre portée CSS de Spotlight nécessitent que le compositeur Xfwm4 soit activé (**Paramètres** → **Peaufinage des fenêtres** → onglet **Compositeur** → _Activer le compositeur d'affichage_). Sans compositeur, le fond autour des coins arrondis peut apparaître opaque.
 - **Keep-above** : GTK4 ne fournit plus `set_keep_above()` en API portable ; le raccourci `Ctrl+Espace` appelle `present()` pour ramener Spotlight au premier plan.
+
+---
+
+## Limites du Finder
+
+- Les tags demandent un système de fichiers avec attributs étendus (ext4, btrfs, xfs…). La liste d'un tag contient les éléments tagués ou déjà affichés par l'application.
+- La corbeille affichée est celle du dossier personnel, pas celles des disques externes.
+- Sur un serveur (`sftp://`, `smb://`), le Finder parcourt et ouvre les fichiers, sans les modifier.
+- Les intitulés de groupe apparaissent en liste et en colonnes ; les vues icônes et galerie sont seulement ordonnées par groupe.
 
 ---
 
