@@ -48,7 +48,7 @@ from finder_views import FileListView, MetadataPreviewPanel, MillerColumn
 from gdrive_rclone import list_drive_remotes_async, lsjson_remote_async, setup_instructions
 from gio_location import is_remote_location, normalize_location, parent_location, split_breadcrumbs
 from git_integration import GitStatus, get_git_status_async, switch_branch_async
-from network_gvfs import mount_network_uri_async, normalize_network_uri
+from network_gvfs import mount_network_uri_async, normalize_network_uri, unmount_uri_async
 from quicklook import QuickLookWindow
 
 
@@ -271,6 +271,7 @@ class FinderWindow(Gtk.ApplicationWindow):
         sidebar.add_css_class("mac-sidebar")
         sidebar.set_size_request(195, -1)
 
+        # ── Section Favoris ──────────────────────────────────────────
         fav_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         fav_lbl = Gtk.Label(label="Favoris", xalign=0, hexpand=True)
         fav_lbl.add_css_class("sidebar-section-title")
@@ -288,19 +289,26 @@ class FinderWindow(Gtk.ApplicationWindow):
         self._sidebar_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self._sidebar_list.connect("row-selected", self._on_sidebar_row_selected)
         self._sidebar_rows: dict[str, Gtk.ListBoxRow] = {}
-        self._rebuild_sidebar()
         sidebar.append(self._sidebar_list)
 
-        # Section Emplacements distants (SSH/SMB & Google Drive)
-        remote_lbl = Gtk.Label(label="Réseau & Cloud", xalign=0)
-        remote_lbl.add_css_class("sidebar-section-title")
-        remote_lbl.set_margin_top(12)
-        sidebar.append(remote_lbl)
+        # ── Section Réseau & Cloud ───────────────────────────────────
+        net_section_lbl = Gtk.Label(label="Réseau & Cloud", xalign=0)
+        net_section_lbl.add_css_class("sidebar-section-title")
+        net_section_lbl.set_margin_top(12)
+        sidebar.append(net_section_lbl)
+
+        # Liste des remotes persistés (sftp/smb)
+        self._network_list = Gtk.ListBox()
+        self._network_list.add_css_class("sidebar-list")
+        self._network_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self._network_list.connect("row-selected", self._on_sidebar_row_selected)
+        self._network_rows: dict[str, Gtk.ListBoxRow] = {}
+        sidebar.append(self._network_list)
 
         net_btn = Gtk.Button()
         net_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         net_box.append(Gtk.Image.new_from_icon_name("network-server-symbolic"))
-        net_box.append(Gtk.Label(label="Réseau / SSH…", xalign=0))
+        net_box.append(Gtk.Label(label="Se connecter au serveur…", xalign=0))
         net_btn.set_child(net_box)
         net_btn.add_css_class("flat")
         net_btn.connect("clicked", lambda _b: self._prompt_network_connect())
@@ -314,6 +322,8 @@ class FinderWindow(Gtk.ApplicationWindow):
         gdrive_btn.add_css_class("flat")
         gdrive_btn.connect("clicked", lambda _b: self._open_google_drive())
         sidebar.append(gdrive_btn)
+
+        self._rebuild_sidebar()
 
         paned.set_start_child(sidebar)
 
@@ -373,13 +383,14 @@ class FinderWindow(Gtk.ApplicationWindow):
         outer.append(status_bar)
 
     def _rebuild_sidebar(self) -> None:
+        # ── Favoris locaux ───────────────────────────────────────────
         row = self._sidebar_list.get_row_at_index(0)
         while row is not None:
             self._sidebar_list.remove(row)
             row = self._sidebar_list.get_row_at_index(0)
         self._sidebar_rows.clear()
 
-        for fav in self._favorites.items:
+        for fav in self._favorites.local_items:
             path = fav["path"]
             lrow = Gtk.ListBoxRow()
             lrow.target_path = path  # type: ignore[attr-defined]
@@ -404,6 +415,37 @@ class FinderWindow(Gtk.ApplicationWindow):
 
             self._sidebar_list.append(lrow)
             self._sidebar_rows[normalize_location(path)] = lrow
+
+        # ── Remotes réseau persistés ─────────────────────────────────
+        row = self._network_list.get_row_at_index(0)
+        while row is not None:
+            self._network_list.remove(row)
+            row = self._network_list.get_row_at_index(0)
+        self._network_rows.clear()
+
+        for fav in self._favorites.remote_items:
+            uri = fav["path"]
+            lrow = Gtk.ListBoxRow()
+            lrow.target_path = uri  # type: ignore[attr-defined]
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            img = Gtk.Image.new_from_icon_name(fav.get("icon", "network-server-symbolic"))
+            img.set_pixel_size(16)
+            lbl = Gtk.Label(label=fav["label"], xalign=0, hexpand=True)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            box.append(img)
+            box.append(lbl)
+
+            # Bouton éjecter (déconnecter)
+            eject_btn = Gtk.Button.new_from_icon_name("media-eject-symbolic")
+            eject_btn.add_css_class("flat")
+            eject_btn.set_tooltip_text("Déconnecter")
+            eject_btn.set_pixel_size(14) if hasattr(eject_btn, "set_pixel_size") else None
+            eject_btn.connect("clicked", lambda _b, u=uri: self._disconnect_network(u))
+            box.append(eject_btn)
+
+            lrow.set_child(box)
+            self._network_list.append(lrow)
+            self._network_rows[uri] = lrow
 
     def _show_favorite_menu(self, anchor: Gtk.Widget, x: float, y: float, path: str) -> None:
         popover = Gtk.Popover()
@@ -668,6 +710,12 @@ class FinderWindow(Gtk.ApplicationWindow):
             self._sidebar_list.select_row(row)
         else:
             self._sidebar_list.unselect_all()
+        # Réseau : sélection dans la liste remotes
+        net_row = self._network_rows.get(path) or self._network_rows.get(norm)
+        if net_row is not None:
+            self._network_list.select_row(net_row)
+        else:
+            self._network_list.unselect_all()
 
     def _update_breadcrumb(self, path: str) -> None:
         child = self._breadcrumb_box.get_first_child()
@@ -905,11 +953,35 @@ class FinderWindow(Gtk.ApplicationWindow):
             self._set_status(err)
             return
         self._set_status(f"Connexion à {uri}…")
+
+        def on_connected(mounted: str) -> None:
+            # Persister le favori réseau si nouveau
+            label = uri.split("://", 1)[1].split("/")[0] if "://" in uri else uri
+            if self._favorites.add_remote(uri, label):
+                self._rebuild_sidebar()
+            self._navigate_to(mounted, push_history=True)
+
         mount_network_uri_async(
             uri=uri,
             parent=self,
-            on_success=lambda mounted: self._navigate_to(mounted, push_history=True),
+            on_success=on_connected,
             on_error=lambda msg: self._set_status(msg),
+        )
+
+    def _disconnect_network(self, uri: str) -> None:
+        self._set_status(f"Déconnexion de {uri}…")
+
+        def on_ok() -> None:
+            self._favorites.remove_remote(uri)
+            self._rebuild_sidebar()
+            self._set_status(f"Déconnecté de {uri}")
+            if normalize_location(self._current_dir) == normalize_location(uri):
+                self._navigate_to(str(Path.home()), push_history=True)
+
+        unmount_uri_async(
+            uri=uri,
+            on_success=on_ok,
+            on_error=lambda msg: self._set_status(f"Erreur déconnexion : {msg}"),
         )
 
     def _open_google_drive(self) -> None:

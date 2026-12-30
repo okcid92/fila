@@ -278,12 +278,12 @@ def default_favorites() -> list[dict[str, str]]:
         return candidate if os.path.isdir(candidate) else home
 
     return [
-        {"label": "Accueil", "icon": "user-home-symbolic", "path": home},
-        {"label": "Bureau", "icon": "user-desktop-symbolic", "path": xdg_or_fallback(GLib.UserDirectory.DIRECTORY_DESKTOP, "Desktop")},
-        {"label": "Documents", "icon": "folder-documents-symbolic", "path": xdg_or_fallback(GLib.UserDirectory.DIRECTORY_DOCUMENTS, "Documents")},
-        {"label": "Téléchargements", "icon": "folder-download-symbolic", "path": xdg_or_fallback(GLib.UserDirectory.DIRECTORY_DOWNLOAD, "Downloads")},
-        {"label": "Images", "icon": "folder-pictures-symbolic", "path": xdg_or_fallback(GLib.UserDirectory.DIRECTORY_PICTURES, "Pictures")},
-        {"label": "Système /", "icon": "drive-harddisk-symbolic", "path": "/"},
+        {"kind": "local", "label": "Accueil", "icon": "user-home-symbolic", "path": home},
+        {"kind": "local", "label": "Bureau", "icon": "user-desktop-symbolic", "path": xdg_or_fallback(GLib.UserDirectory.DIRECTORY_DESKTOP, "Desktop")},
+        {"kind": "local", "label": "Documents", "icon": "folder-documents-symbolic", "path": xdg_or_fallback(GLib.UserDirectory.DIRECTORY_DOCUMENTS, "Documents")},
+        {"kind": "local", "label": "Téléchargements", "icon": "folder-download-symbolic", "path": xdg_or_fallback(GLib.UserDirectory.DIRECTORY_DOWNLOAD, "Downloads")},
+        {"kind": "local", "label": "Images", "icon": "folder-pictures-symbolic", "path": xdg_or_fallback(GLib.UserDirectory.DIRECTORY_PICTURES, "Pictures")},
+        {"kind": "local", "label": "Système /", "icon": "drive-harddisk-symbolic", "path": "/"},
     ]
 
 
@@ -299,11 +299,17 @@ class FavoritesStore:
             try:
                 data = json.loads(self._path.read_text(encoding="utf-8"))
                 if isinstance(data, list) and data:
-                    valid = [
-                        {"label": str(d["label"]), "icon": str(d.get("icon", "folder-symbolic")), "path": str(d["path"])}
-                        for d in data
-                        if isinstance(d, dict) and "label" in d and "path" in d
-                    ]
+                    valid = []
+                    for d in data:
+                        if not isinstance(d, dict) or "label" not in d or "path" not in d:
+                            continue
+                        entry: dict[str, str] = {
+                            "kind": str(d.get("kind", "local")),
+                            "label": str(d["label"]),
+                            "icon": str(d.get("icon", "folder-symbolic")),
+                            "path": str(d["path"]),
+                        }
+                        valid.append(entry)
                     if valid:
                         return valid
             except Exception:
@@ -319,10 +325,10 @@ class FavoritesStore:
 
     def add(self, path: str, label: Optional[str] = None) -> bool:
         abs_path = os.path.abspath(path)
-        if any(os.path.abspath(it["path"]) == abs_path for it in self.items):
+        if any(os.path.abspath(it["path"]) == abs_path for it in self.items if it.get("kind", "local") == "local"):
             return False
         name = label or Path(abs_path).name or abs_path
-        self.items.append({"label": name, "icon": "folder-symbolic", "path": abs_path})
+        self.items.append({"kind": "local", "label": name, "icon": "folder-symbolic", "path": abs_path})
         self.save()
         return True
 
@@ -334,3 +340,31 @@ class FavoritesStore:
             self.save()
             return True
         return False
+
+    def add_remote(self, uri: str, label: Optional[str] = None) -> bool:
+        """Ajoute un favori réseau (sftp://, smb://) à la liste persistée."""
+        uri = uri.rstrip("/")
+        if any(it.get("path") == uri and it.get("kind") == "remote" for it in self.items):
+            return False
+        name = label or uri
+        self.items.append({"kind": "remote", "label": name, "icon": "network-server-symbolic", "path": uri})
+        self.save()
+        return True
+
+    def remove_remote(self, uri: str) -> bool:
+        """Supprime un favori réseau de la liste persistée."""
+        uri = uri.rstrip("/")
+        before = len(self.items)
+        self.items = [it for it in self.items if not (it.get("kind") == "remote" and it.get("path") == uri)]
+        if len(self.items) != before:
+            self.save()
+            return True
+        return False
+
+    @property
+    def local_items(self) -> list[dict[str, str]]:
+        return [it for it in self.items if it.get("kind", "local") == "local"]
+
+    @property
+    def remote_items(self) -> list[dict[str, str]]:
+        return [it for it in self.items if it.get("kind") == "remote"]

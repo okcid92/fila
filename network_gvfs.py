@@ -6,6 +6,7 @@ Sécurité :
   si l'utilisateur choisit de mémoriser, sinon NEVER).
 - Vérification explicite de la clé d'hôte (signal `ask-question` de Gio.MountOperation) :
   aucune clé inconnue n'est acceptée automatiquement.
+- Annulation possible via Gio.Cancellable passé en paramètre.
 """
 
 from __future__ import annotations
@@ -171,12 +172,17 @@ def mount_network_uri_async(
     parent: Optional[Gtk.Window],
     on_success: Callable[[str], None],
     on_error: Callable[[str], None],
-) -> None:
-    """Monte un volume GVfs sftp:// ou smb:// avec demande d'identifiants et clé d'hôte."""
+    cancellable: Optional[Gio.Cancellable] = None,
+) -> Gio.Cancellable:
+    """Monte un volume GVfs sftp:// ou smb:// avec demande d'identifiants et clé d'hôte.
+
+    Retourne le Gio.Cancellable utilisé pour permettre l'annulation depuis l'appelant.
+    """
     if not is_remote_location(uri):
         on_error("URI réseau invalide (attendu : sftp:// ou smb://).")
-        return
+        return Gio.Cancellable()
 
+    cancel = cancellable or Gio.Cancellable()
     gfile = to_gfile(uri)
     mount_op = Gio.MountOperation.new()
 
@@ -193,6 +199,8 @@ def mount_network_uri_async(
         try:
             source.mount_enclosing_volume_finish(res)
         except GLib.Error as exc:
+            if exc.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED):
+                return
             if exc.matches(Gio.io_error_quark(), Gio.IOErrorEnum.ALREADY_MOUNTED):
                 on_success(uri)
                 return
@@ -200,4 +208,37 @@ def mount_network_uri_async(
             return
         on_success(uri)
 
-    gfile.mount_enclosing_volume(Gio.MountMountFlags.NONE, mount_op, None, on_mount_done)
+    gfile.mount_enclosing_volume(Gio.MountMountFlags.NONE, mount_op, cancel, on_mount_done)
+    return cancel
+
+
+def unmount_uri_async(
+    uri: str,
+    on_success: Callable[[], None],
+    on_error: Callable[[str], None],
+) -> None:
+    """Démonte proprement un volume GVfs monté (sftp://, smb://)."""
+    gfile = to_gfile(uri)
+
+    def on_found_enclosing(source: Gio.File, res: Gio.AsyncResult) -> None:
+        try:
+            mount = source.find_enclosing_mount_finish(res)
+        except GLib.Error as exc:
+            on_error(f"Volume introuvable : {exc.message}")
+            return
+
+        def on_unmounted(_mount: Gio.Mount, res2: Gio.AsyncResult) -> None:
+            try:
+                _mount.unmount_with_operation_finish(res2)
+                on_success()
+            except GLib.Error as exc2:
+                on_error(f"Déconnexion échouée : {exc2.message}")
+
+        mount.unmount_with_operation(
+            Gio.MountUnmountFlags.NONE,
+            Gio.MountOperation.new(),
+            None,
+            on_unmounted,
+        )
+
+    gfile.find_enclosing_mount_async(GLib.PRIORITY_DEFAULT, None, on_found_enclosing)
