@@ -749,43 +749,135 @@ class FinderWindow(Gtk.ApplicationWindow):
 
     def _on_git_btn_clicked(self, btn: Gtk.Button) -> None:
         status = self._git_status
-        if not status.is_repo or not status.branches:
+        if not status.is_repo:
             return
         if self._active_popover is not None:
             old = self._active_popover
             self._active_popover = None
             old.popdown()
+
         popover = Gtk.Popover()
         popover.set_has_arrow(True)
         popover.set_parent(btn)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        box.add_css_class("context-menu-box")
 
-        title = Gtk.Label(label="Branches locales (git switch)", xalign=0)
+        shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        shell.set_size_request(300, -1)
+        shell.add_css_class("context-menu-box")
+        shell.set_margin_top(6)
+        shell.set_margin_bottom(6)
+        shell.set_margin_start(6)
+        shell.set_margin_end(6)
+
+        title = Gtk.Label(label="Changer de branche (git switch)", xalign=0)
         title.add_css_class("sidebar-section-title")
-        box.append(title)
+        shell.append(title)
 
-        for branch in status.branches:
-            label = f"● {branch}" if branch == status.branch else f"   {branch}"
-            b = Gtk.Button(label=label)
-            b.set_halign(Gtk.Align.FILL)
-            lbl = b.get_child()
-            if isinstance(lbl, Gtk.Label):
-                lbl.set_xalign(0)
-            b.set_sensitive(branch != status.branch)
-            b.connect(
-                "clicked",
-                lambda _b, br=branch, root=status.repo_root: (
-                    popover.popdown(),
-                    self._switch_git_branch(root, br),
-                ),
-            )
-            box.append(b)
+        search = Gtk.SearchEntry()
+        search.set_placeholder_text("Filtrer les branches…")
+        shell.append(search)
 
-        popover.set_child(box)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_min_content_height(80)
+        scroll.set_max_content_height(320)
+        scroll.set_propagate_natural_height(True)
+
+        lb = Gtk.ListBox()
+        lb.set_selection_mode(Gtk.SelectionMode.NONE)
+        lb.add_css_class("context-menu-box")
+        scroll.set_child(lb)
+        shell.append(scroll)
+
+        all_local = list(status.branches)
+        all_remote = list(status.branches_remote)
+
+        # Construit le contenu de lb selon le filtre courant
+        def _populate(query: str = "") -> None:
+            row = lb.get_row_at_index(0)
+            while row is not None:
+                lb.remove(row)
+                row = lb.get_row_at_index(0)
+
+            q = query.strip().lower()
+            local_filtered = [b for b in all_local if q in b.lower()] if q else all_local
+            remote_filtered = [b for b in all_remote if q in b.lower()] if q else all_remote
+
+            def _add_section(label: str, branches: list[str], is_remote: bool) -> None:
+                if not branches:
+                    return
+                hdr = Gtk.ListBoxRow()
+                hdr.set_selectable(False)
+                hdr.set_activatable(False)
+                lbl = Gtk.Label(label=label, xalign=0)
+                lbl.add_css_class("sidebar-section-title")
+                lbl.set_margin_start(4)
+                hdr.set_child(lbl)
+                lb.append(hdr)
+
+                for branch in branches:
+                    is_current = (branch == status.branch)
+                    brow = Gtk.ListBoxRow()
+                    brow.set_activatable(not is_current)
+                    brow.set_selectable(False)
+
+                    bbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    bbox.set_margin_start(8)
+                    bbox.set_margin_end(8)
+                    bbox.set_margin_top(3)
+                    bbox.set_margin_bottom(3)
+
+                    icon_name = (
+                        "object-select-symbolic" if is_current
+                        else ("network-server-symbolic" if is_remote else "git-branch-symbolic" if _has_branch_icon() else "go-next-symbolic")
+                    )
+                    ico = Gtk.Image.new_from_icon_name(icon_name)
+                    ico.set_pixel_size(14)
+                    bbox.append(ico)
+
+                    blbl = Gtk.Label(label=branch, xalign=0, hexpand=True)
+                    blbl.set_ellipsize(Pango.EllipsizeMode.END)
+                    if is_current:
+                        blbl.add_css_class("sidebar-section-title")
+                    bbox.append(blbl)
+
+                    brow.set_child(bbox)
+                    brow._branch = branch  # type: ignore[attr-defined]
+                    lb.append(brow)
+
+            _add_section("Locales", local_filtered, False)
+            _add_section("Distantes", remote_filtered, True)
+
+            if not local_filtered and not remote_filtered:
+                empty = Gtk.ListBoxRow()
+                empty.set_selectable(False)
+                empty.set_activatable(False)
+                empty.set_child(Gtk.Label(label="Aucune branche trouvée", xalign=0))
+                lb.append(empty)
+
+        def _has_branch_icon() -> bool:
+            # git-branch-symbolic n'existe pas dans tous les thèmes
+            theme = Gtk.IconTheme.get_for_display(self.get_display())
+            return theme.has_icon("git-branch-symbolic") if theme else False
+
+        _populate()
+
+        search.connect("search-changed", lambda e: _populate(e.get_text()))
+
+        def _on_row_activated(_lb: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
+            branch = getattr(row, "_branch", None)
+            if branch is None or branch == status.branch:
+                return
+            popover.popdown()
+            self._switch_git_branch(status.repo_root, branch)
+
+        lb.connect("row-activated", _on_row_activated)
+
+        popover.set_child(shell)
         popover.connect("closed", self._on_popover_closed)
         self._active_popover = popover
         popover.popup()
+        # Focus sur la recherche dès l'ouverture
+        GLib.idle_add(search.grab_focus)
 
     def _switch_git_branch(self, repo_root: str, branch: str) -> None:
         self._set_status(f"Bascule Git vers « {branch} »…")

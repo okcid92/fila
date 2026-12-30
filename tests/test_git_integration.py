@@ -27,6 +27,8 @@ def test_git_status_and_switch_no_force(tmp_path: Path) -> None:
     assert status.is_repo
     assert status.branch == "main"
     assert set(status.branches) == {"main", "feature"}
+    # Pas de remote configuré dans le repo de test → liste vide
+    assert isinstance(status.branches_remote, list)
     assert not status.dirty
 
     # Bascule propre via git switch
