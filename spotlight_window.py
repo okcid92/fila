@@ -45,8 +45,11 @@ from spotlight_index import (
     display_text,
     fuzzy_score,
     list_folder_sync,
+    match_path_entries,
+    parse_path_query,
+    relevant_score,
 )
-from x11_window import position_window_top_center_x11
+from x11_window import TOP_RATIO, position_window_top_center_x11
 
 MAX_RESULTS = 8
 MAX_APPS = 4  # laisse de la place aux fichiers
@@ -140,10 +143,12 @@ def _file_icon(name: str) -> str:
     return Gio.content_type_get_generic_icon_name(ctype) or "text-x-generic"
 
 
-def list_folder_async(path: str, on_done: Callable[[list[FolderEntry], str], None]) -> None:
+def list_folder_async(
+    path: str, on_done: Callable[[list[FolderEntry], str], None], show_hidden: bool = False,
+) -> None:
     """Liste un dossier en arrière-plan (il peut être sur un montage réseau lent)."""
     def worker() -> None:
-        entries, err = list_folder_sync(path)
+        entries, err = list_folder_sync(path, show_hidden)
         GLib.idle_add(on_done, entries, err)
 
     threading.Thread(target=worker, daemon=True).start()
@@ -191,6 +196,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._browse_error = ""
         self._browse_token = 0
         self._browse_origin_query = ""
+        # Dernier dossier listé pour un chemin saisi : (dossier, cachés) -> (éléments, erreur)
+        self._path_key: Optional[tuple[str, bool]] = None
+        self._path_listing: Optional[tuple[list[FolderEntry], str]] = None  # None : en cours
 
         self._build_ui()
         self._bind_events()
@@ -203,7 +211,15 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         shell.add_css_class("spotlight-shell")
         shell.set_size_request(620, -1)
-        self.set_child(shell)
+        shell.set_valign(Gtk.Align.START)
+        self._shell = shell
+        self._backdrop = Gtk.Box()
+        self._backdrop.append(shell)
+        self.set_child(self._backdrop)
+        # La zone transparente autour de la barre se comporte comme l'extérieur de la fenêtre
+        outside = Gtk.GestureClick()
+        outside.connect("pressed", self._on_backdrop_pressed)
+        self._backdrop.add_controller(outside)
 
         entry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self._entry = Gtk.SearchEntry()
@@ -269,9 +285,24 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._apps_by_path = {a.desktop_path: a for a in apps}
         return False
 
-    def _position_top_center(self) -> None:
-        """Applique le centrage X11 (python3-xlib) après mapping de la fenêtre."""
+    def _on_backdrop_pressed(self, _gesture: Gtk.GestureClick, _n: int, x: float, y: float) -> None:
+        target = self._backdrop.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if target is None or target is self._backdrop:
+            self.set_visible(False)
+
+    def _position_near_top(self) -> None:
+        """Place la barre vers le haut de l'écran."""
         self.set_default_size(640, -1)
+        display = self.get_display()
+        if "Wayland" in type(display).__name__:
+            # Wayland interdit de se placer soi-même et le bureau centre la fenêtre : une
+            # fenêtre transparente plus haute amène la barre, calée en haut, à TOP_RATIO.
+            surface = self.get_surface()
+            monitor = display.get_monitor_at_surface(surface) if surface is not None else None
+            monitor = monitor or display.get_monitors().get_item(0)
+            if monitor is not None:
+                self._backdrop.set_size_request(-1, int(monitor.get_geometry().height * (1 - 2 * TOP_RATIO)))
+            return
 
         def apply_x11() -> bool:
             if self.get_visible():
@@ -285,9 +316,10 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._confirm_open = False
         self._clear_error()
         self._reset_browse()
+        self._path_key = None
         self._entry.set_text("")
         self._show_recent_apps()
-        self._position_top_center()
+        self._position_near_top()
         self.present()
         self._entry.grab_focus()
 
@@ -381,8 +413,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         token = self._new_search()
         query = entry.get_text().strip()
 
-        # Filtre de dossier, champ vide et commandes sont instantanés
-        if self._browse_path is not None or not query or query.startswith(">"):
+        # Filtre de dossier, chemin, champ vide et commandes sont instantanés
+        if self._browse_path is not None or not query or query.startswith(">") or parse_path_query(query):
             self._search_now(query, token)
             return
 
@@ -397,8 +429,13 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         return self._search_token
 
     def _search_now(self, query: str, token: int) -> None:
-        if self._browse_path is not None:
+        path_query = parse_path_query(query)
+        if self._browse_path is not None and not query.startswith(("/", "~")):
             self._render_browse(query, token)
+        elif path_query is not None:
+            if self._browse_path is not None:
+                self._reset_browse()
+            self._search_path(query, *path_query)
         elif not query:
             self._show_recent_apps()
         else:
@@ -457,6 +494,92 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             if len(results) >= MAX_RESULTS:
                 break
         self._render_results(results)
+
+    # -- Chemin saisi ------------------------------------------------------
+
+    def _search_path(self, query: str, folder: str, name: str) -> None:
+        """Complète un chemin saisi, en ne listant le dossier qu'une fois."""
+        key = (folder, name.startswith("."))
+        if key != self._path_key:
+            self._path_key = key
+            self._path_listing = None
+
+            def on_listed(entries: list[FolderEntry], err: str) -> bool:
+                if key == self._path_key:
+                    self._path_listing = (entries, err)
+                    current = self._entry.get_text().strip()
+                    parsed = parse_path_query(current)
+                    if self._browse_path is None and parsed is not None and (parsed[0], parsed[1].startswith(".")) == key:
+                        self._render_path(current, *parsed)
+                return False
+
+            list_folder_async(folder, on_listed, show_hidden=key[1])
+        self._render_path(query, folder, name)
+
+    def _render_path(self, query: str, folder: str, name: str) -> None:
+        self._results_query = query
+        token = self._new_search()
+        if self._path_listing is None:
+            self._render_results([])
+            return
+        entries, err = self._path_listing
+        found = match_path_entries(entries, name)
+        if not name and not err:
+            found = [FolderEntry(os.path.basename(folder) or "/", folder, True), *found]
+        results = [
+            SpotlightResult(
+                kind="path",
+                category="Chemin",
+                title=display_text(entry.name),
+                subtitle=display_path(entry.path),
+                badge="Dossier" if entry.is_dir else "Fichier",
+                icon_name=folder_icon_name(entry.path) if entry.is_dir else _file_icon(entry.name),
+                payload=entry.path,
+                usage_key=f"file:{entry.path}",
+                token=token,
+            )
+            for entry in found[:MAX_RESULTS]
+        ]
+        self._render_results(results or [self._web_result(query, token)])
+
+    def _open_path(self, path: str) -> None:
+        """Ouvre un dossier dans le Finder, ou un fichier avec son application."""
+        if os.path.isdir(path) and self._on_open_folder is not None:
+            self.set_visible(False)
+            self._on_open_folder(path)
+            return
+        ok, err = open_with_default_app(path)
+        if ok:
+            self.set_visible(False)
+        else:
+            self._show_error(err)
+
+    def _complete_path(self, res: SpotlightResult) -> bool:
+        """Tab ou → : remplace le texte par le chemin choisi, comme dans un terminal."""
+        is_dir = res.badge == "Dossier"
+        text = display_path(res.payload).rstrip("/") + ("/" if is_dir else "")
+        if text == self._entry.get_text():
+            # Dossier déjà complété : passer à son premier élément
+            if len(self._current_results) > 1 and res is self._current_results[0]:
+                return self._complete_path(self._current_results[1])
+            return True
+        self._entry.set_text(text)
+        self._entry.set_position(-1)
+        self._sync_results_with_entry()
+        return True
+
+    @staticmethod
+    def _web_result(query: str, token: int) -> SpotlightResult:
+        return SpotlightResult(
+            kind="web",
+            category="Web",
+            title=f"Rechercher « {query} » sur Google",
+            subtitle="Ouvre le navigateur par défaut",
+            badge="Google",
+            icon_name="web-browser",
+            payload=query,
+            token=token,
+        )
 
     def _show_recent_apps(self) -> None:
         self._search_token += 1
@@ -561,8 +684,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         # 5. Applications classées par pertinence floue + fréquence d'usage
         scored_apps: list[tuple[int, DesktopApp]] = []
         for app in self._apps:
-            s_name = fuzzy_score(query, app.name)
-            s_blob = fuzzy_score(query, app.search_blob) // 2
+            s_name = relevant_score(query, app.name)
+            s_blob = relevant_score(query, app.search_blob) // 2
             score = max(s_name, s_blob)
             if score > 0:
                 score += self._usage.bonus(f"app:{app.desktop_path}")
@@ -603,18 +726,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
         # 7. Recherche sur le Web, toujours proposée en dernier
         results = results[: MAX_RESULTS - 1]
-        results.append(
-            SpotlightResult(
-                kind="web",
-                category="Web",
-                title=f"Rechercher « {query} »",
-                subtitle="Ouvre le navigateur par défaut",
-                badge="DuckDuckGo",
-                icon_name="web-browser-symbolic",
-                payload=query,
-                token=token,
-            )
-        )
+        results.append(self._web_result(query, token))
         self._render_results(results)
 
     def _render_results(self, results: list[SpotlightResult]) -> None:
@@ -720,6 +832,11 @@ class SpotlightWindow(Gtk.ApplicationWindow):
     def _execute_selected(self, open_in_finder: bool = False) -> None:
         self._sync_results_with_entry()
         if not self._current_results:
+            typed = parse_path_query(self._entry.get_text())
+            if self._browse_path is None and typed is not None:
+                # Entrée avant la fin du listage : ouvrir le chemin tel qu'il est écrit
+                self._open_path(os.path.join(*typed) if typed[1] else typed[0])
+                return
             # Dossier vide : Entrée ouvre le dossier parcouru lui-même
             if (
                 self._browse_path is not None
@@ -749,6 +866,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if idx is None or idx >= len(self._current_results):
             return False
         res = self._current_results[idx]
+        if res.kind == "path":
+            return self._complete_path(res)
         if res.kind != "file" or res.payload == self._browse_path or not os.path.isdir(res.payload):
             return False
         self._enter_browse(res.payload)
@@ -844,9 +963,13 @@ class SpotlightWindow(Gtk.ApplicationWindow):
                 confirm_label="Confirmer",
                 on_confirm=lambda: self._launch_system(cmd_parts, res.title),
             )
+        elif res.kind == "path":
+            if res.usage_key:
+                self._usage.record(res.usage_key)
+            self._open_path(os.path.dirname(res.payload) if open_in_finder and not os.path.isdir(res.payload) else res.payload)
         elif res.kind == "web":
             try:
-                Gio.AppInfo.launch_default_for_uri(f"https://duckduckgo.com/?q={quote_plus(res.payload)}", None)
+                Gio.AppInfo.launch_default_for_uri(f"https://www.google.com/search?q={quote_plus(res.payload)}", None)
                 self.set_visible(False)
             except GLib.Error as exc:
                 self._show_error(f"Impossible d'ouvrir le navigateur : {exc.message}")

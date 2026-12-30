@@ -77,6 +77,6 @@ A location string is a local path, a remote URI (`sftp://`, `smb://`) or a virtu
 
 `~/.config/kali-macos-suite/` holds `settings.json`, `favorites.json` (sidebar; entries have `kind` `local` or `remote`), `tags.json` (paths known to have tags; the file attribute is authoritative) and `spotlight_usage.json` (ranking). `AppSettings`, `FavoritesStore`, `TagIndex` and `UsageStore` accept a `path` argument; use it in tests to avoid touching the real files.
 
-### X11
+### Spotlight placement (X11 and Wayland)
 
-GTK4 can't position windows, so `x11_window.py` finds the Spotlight window by its title and moves it with python3-xlib, on the monitor containing the pointer. Changing the window title breaks this. Without python3-xlib, or outside X11, placement is left to the window manager.
+GTK4 can't position windows, so `x11_window.py` finds the Spotlight window by its title and moves it with python3-xlib, on the monitor containing the pointer. Changing the window title breaks this. Without python3-xlib, placement is left to the window manager. On Wayland no client can move itself, so `_position_near_top()` makes the window taller with a transparent area below the bar: once the compositor centers it, the bar sits at `TOP_RATIO`. Clicks in that area close Spotlight.

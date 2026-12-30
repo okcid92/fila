@@ -27,7 +27,7 @@ def test_gdrive_setup_instructions_have_no_secrets() -> None:
 def test_spotlight_geometry_centered_upper_third() -> None:
     x, y = compute_spotlight_geometry(1920, 1080, 640, 90)
     assert x == (1920 - 640) // 2
-    assert 200 <= y <= 360
+    assert 150 <= y <= 230
 
 
 def test_gdrive_mountpoint_layout_and_never_in_repo() -> None:

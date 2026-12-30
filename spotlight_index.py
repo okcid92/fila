@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from urllib.parse import unquote
 
 CONFIG_DIR = Path.home() / ".config" / "kali-macos-suite"
 USAGE_PATH = CONFIG_DIR / "spotlight_usage.json"
@@ -70,6 +71,57 @@ def fuzzy_score(query: str, text: str) -> int:
     return max(1, score - min(len(t) - len(q), 80))
 
 
+def relevant_score(query: str, text: str) -> int:
+    """`fuzzy_score`, ramené à 0 quand les lettres ne sont qu'éparpillées dans le texte.
+
+    Garde les sous-chaînes, les initiales (« vsc ») et les oublis de lettre, pour
+    qu'un terme inconnu ne ramène aucun résultat sans rapport.
+    """
+    q, t = query.strip().lower(), text.strip().lower()
+    if not q:
+        return 0
+    if q not in t:
+        initials = "".join(word[0] for word in re.split(r"[\s\-_./]+", t) if word)
+        # Lettres presque contiguës : au plus une lettre oubliée entre deux
+        close = len(q) >= 4 and re.search(".?".join(map(re.escape, q)), t) is not None
+        if not close and not (len(q) >= 2 and q in initials):
+            return 0
+    return fuzzy_score(q, t)
+
+
+def parse_path_query(query: str, home: Optional[str] = None) -> Optional[tuple[str, str]]:
+    """Découpe un chemin saisi en (dossier à lister, début du nom), ou None.
+
+    Accepte `/chemin`, `~/chemin`, `file://…`, les guillemets, et un chemin relatif
+    au dossier personnel si son premier dossier existe (`Documents/notes`).
+    """
+    home = home or str(Path.home())
+    text = query.strip()
+    if len(text) > 1 and text[0] == text[-1] and text[0] in "'\"":
+        text = text[1:-1]
+    text = text.strip("'\"") if text[:1] in ("'", '"') else text
+    if text.startswith("file://"):
+        text = unquote(text[len("file://"):])
+    if text == "~" or text.startswith("~/"):
+        text = home + (text[1:] or "/")
+    elif not text.startswith("/"):
+        first, sep, _rest = text.partition("/")
+        if not sep or not first or not os.path.isdir(os.path.join(home, first)):
+            return None
+        text = os.path.join(home, text)
+    folder, name = os.path.split(text)
+    if name in (".", ".."):
+        folder, name = text, ""
+    return "/" + os.path.normpath(folder).lstrip("/"), name
+
+
+def match_path_entries(entries: list["FolderEntry"], name: str) -> list["FolderEntry"]:
+    """Éléments dont le nom commence par `name`, puis ceux qui le contiennent."""
+    low = name.lower()
+    hits = [e for e in entries if low in e.name.lower()]
+    return sorted(hits, key=lambda e: (e.name != name, e.name.lower() != low, not e.name.lower().startswith(low)))
+
+
 def display_text(text: str) -> str:
     """Rend un nom de fichier affichable, même s'il n'est pas de l'UTF-8 valide.
 
@@ -94,7 +146,7 @@ class FolderEntry:
     is_dir: bool
 
 
-def list_folder_sync(path: str) -> tuple[list[FolderEntry], str]:
+def list_folder_sync(path: str, show_hidden: bool = False) -> tuple[list[FolderEntry], str]:
     """Liste les éléments visibles d'un dossier (dossiers d'abord) : (éléments, erreur).
 
     Les liens vers un dossier comptent comme des dossiers ; un lien illisible
@@ -104,7 +156,7 @@ def list_folder_sync(path: str) -> tuple[list[FolderEntry], str]:
     try:
         with os.scandir(path) as it:
             for entry in it:
-                if entry.name.startswith("."):
+                if entry.name.startswith(".") and not show_hidden:
                     continue
                 try:
                     is_dir = entry.is_dir()
@@ -115,6 +167,8 @@ def list_folder_sync(path: str) -> tuple[list[FolderEntry], str]:
         return [], "Permission refusée"
     except FileNotFoundError:
         return [], "Dossier introuvable"
+    except NotADirectoryError:
+        return [], "Ce n'est pas un dossier"
     except OSError as exc:
         return [], f"Lecture impossible : {exc.strerror or exc}"
     entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
@@ -261,7 +315,7 @@ class FileIndex:
             snapshot = list(self._entries)
         scored: list[tuple[int, IndexedFile]] = []
         for item in snapshot:
-            base = fuzzy_score(query, item.lower_name)
+            base = relevant_score(query, item.lower_name)
             if base > 0:
                 if usage is not None:
                     base += usage.bonus(f"file:{item.path}")

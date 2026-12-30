@@ -13,6 +13,9 @@ from spotlight_index import (
     display_text,
     fuzzy_score,
     list_folder_sync,
+    match_path_entries,
+    parse_path_query,
+    relevant_score,
 )
 
 
@@ -98,3 +101,37 @@ def test_display_helpers() -> None:
     assert display_path("/home/bob", home="/home/bob") == "~"
     assert display_path("/home/bob/Docs", home="/home/bob") == "~/Docs"
     assert display_path("/home/bobby", home="/home/bob") == "/home/bobby"
+
+
+def test_relevant_score_drops_scattered_letters() -> None:
+    assert relevant_score("pay", "netcat tcp/ip swiss army knife play") == 0
+    assert relevant_score("vsc", "Visual Studio Code") > 0
+    assert relevant_score("firefx", "firefox") > 0
+    assert relevant_score("fire", "Firefox") > 0
+    assert relevant_score("recette de crêpes", "Paramètres") == 0
+
+
+def test_parse_path_query(tmp_path: Path) -> None:
+    home = str(tmp_path)
+    (tmp_path / "Documents").mkdir()
+    parse = lambda q: parse_path_query(q, home)
+    assert parse("/") == ("/", "")
+    assert parse("/etc/hos") == ("/etc", "hos")
+    assert parse("/etc/") == ("/etc", "")
+    assert parse("//etc/hos") == ("/etc", "hos")
+    assert parse("~") == (home, "")
+    assert parse("~/Doc") == (home, "Doc")
+    assert parse("Documents/a b") == (f"{home}/Documents", "a b")
+    assert parse("'/etc/ho st'") == ("/etc", "ho st")
+    assert parse("file:///tmp/a%20b") == ("/tmp", "a b")
+    assert parse("/etc/..") == ("/", "")
+    for other in ("firefox", "1/2", "km/h", "~bob", "", "> ls /tmp"):
+        assert parse(other) is None
+
+
+def test_match_path_entries_prefers_exact_then_prefix(tmp_path: Path) -> None:
+    for name in ("mes notes", "notes.txt", "notes", ".notes"):
+        (tmp_path / name).touch()
+    entries, _err = list_folder_sync(str(tmp_path), show_hidden=True)
+    assert [e.name for e in match_path_entries(entries, "notes")] == ["notes", "notes.txt", ".notes", "mes notes"]
+    assert match_path_entries(entries, "zzz") == []

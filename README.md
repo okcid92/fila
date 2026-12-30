@@ -4,7 +4,7 @@ Application de bureau native **Python 3 / GTK4 / PyGObject** (sans libadwaita) p
 
 1. **Finder** : quatre vues (**icônes**, **liste**, **colonnes**, **galerie**) avec vignettes, **onglets**, **tags de couleur**, recherche récursive, tri et groupement, corbeille (remettre, vider), fenêtre d'informations, compression et extraction, duplication, alias, renommage par lot, annulation (`Ctrl+Z`), glisser-déposer, serveurs, Google Drive et branches Git.
 2. **Quick Look** (coup d'œil) : aperçu asynchrone des **images**, **texte/code** (50 Ko max), **PDF** (`pdftoppm`), **audio/vidéo** (`Gtk.Video`), et fiche métadonnées pour les autres types. Suit la sélection du Finder en direct.
-3. **Spotlight** : lanceur rapide flottant avec **index de fichiers en arrière-plan**, anti-rebond, classement flou pondéré par la fréquence d'usage, sections par catégorie, **calculatrice AST sécurisée**, **conversions d'unités**, **applications récentes**, **recherche Web**, **actions système avec confirmation**, et **commandes `>` confirmées explicitement**.
+3. **Spotlight** : lanceur rapide flottant avec **index de fichiers en arrière-plan**, anti-rebond, classement flou pondéré par la fréquence d'usage, sections par catégorie, **calculatrice AST sécurisée**, **conversions d'unités**, **applications récentes**, **ouverture par chemin** (`~/Documents/…`, `/etc/…`), **recherche Google**, **actions système avec confirmation**, et **commandes `>` confirmées explicitement**.
 
 ---
 
@@ -31,7 +31,7 @@ kali-macos-suite/
 ├── git_integration.py       # Détection dépôt/branche et bascule via `git switch`
 ├── network_gvfs.py          # Connexion sftp:// / smb:// GVfs + trousseau + clé d'hôte
 ├── gdrive_rclone.py         # Intégration Google Drive via rclone (OAuth personnel)
-├── x11_window.py            # Centrage tiers supérieur Spotlight sous X11 (python3-xlib)
+├── x11_window.py            # Placement de Spotlight en haut de l'écran sous X11 (python3-xlib)
 ├── quicklook.py             # Aperçu rapide asynchrone (image, texte, PDF, média)
 ├── spotlight_window.py      # Interface Spotlight (catégories, confirmations, erreurs)
 ├── spotlight_index.py       # Index fichiers, fuzzy_score, UsageStore, convert_units
@@ -63,7 +63,7 @@ Paquets Debian/Kali installés par `setup.sh` :
 - `gvfs-backends`, `gvfs-fuse` (montages `sftp://` / `smb://` et accès shell)
 - `rclone`, `fuse3` (montage Google Drive avec client ID OAuth personnel)
 - `ffmpeg` (optionnel, non installé par le script : vignettes des vidéos)
-- `python3-xlib` (centrage de Spotlight dans le tiers supérieur sous X11)
+- `python3-xlib` (placement de Spotlight en haut de l'écran sous X11)
 
 ---
 
@@ -123,6 +123,10 @@ python3 main.py --quit
 | `Ctrl+,`                             | Réglages (apparence, couleur d'accentuation, options)        |
 | `Ctrl+Espace` / `Ctrl+Q`             | Spotlight / quitter                                          |
 
+### Ouvrir un chemin (Spotlight)
+
+Tapez un chemin : `~/Documents/`, `/etc/hosts`, `Documents/notes.txt` (relatif au dossier personnel) ou `file://…`. `Tab` complète le chemin, `Entrée` ouvre le dossier dans le Finder ou le fichier avec son application. Commencez un nom par `.` pour voir les fichiers cachés.
+
 ### Navigation dans les dossiers (Spotlight)
 
 | Raccourci              | Action                                                                |
@@ -146,7 +150,7 @@ python3 main.py --quit
 
 ## Limites connues GTK4 / X11 / Xfce (transparence & position Spotlight)
 
-- **Positionnement exact** : GTK4 a supprimé `gtk_window_move()` (utilisé par GTK3). Sous X11, l'application place elle-même Spotlight dans le tiers supérieur du moniteur actif grâce à `python3-xlib`. Si ce paquet est absent ou si la session n'est pas X11, le placement est délégué au gestionnaire de fenêtres (sous Xfce : **Paramètres** → **Peaufinage des fenêtres** → onglet **Placement**).
+- **Positionnement exact** : GTK4 a supprimé `gtk_window_move()` (utilisé par GTK3). Sous X11, l'application place elle-même Spotlight vers le haut du moniteur actif grâce à `python3-xlib`. Sous Wayland, la fenêtre est agrandie par une zone transparente pour que la barre apparaisse à la même hauteur, si le bureau centre les nouvelles fenêtres (cas de GNOME). Sous X11 sans ce paquet, le placement est délégué au gestionnaire de fenêtres (sous Xfce : **Paramètres** → **Peaufinage des fenêtres** → onglet **Placement**).
 - **Transparence & ombres** : les coins arrondis et l'ombre portée CSS de Spotlight nécessitent que le compositeur Xfwm4 soit activé (**Paramètres** → **Peaufinage des fenêtres** → onglet **Compositeur** → _Activer le compositeur d'affichage_). Sans compositeur, le fond autour des coins arrondis peut apparaître opaque.
 - **Keep-above** : GTK4 ne fournit plus `set_keep_above()` en API portable ; le raccourci `Ctrl+Espace` appelle `present()` pour ramener Spotlight au premier plan.
 

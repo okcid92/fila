@@ -23,6 +23,10 @@ except ImportError:
     HAS_XLIB = False
 
 
+# Haut de la barre Spotlight, en fraction de la hauteur de l'écran
+TOP_RATIO = 0.18
+
+
 def compute_spotlight_geometry(
     screen_w: int,
     screen_h: int,
@@ -31,7 +35,7 @@ def compute_spotlight_geometry(
 ) -> tuple[int, int]:
     """Calcule (x, y) centré horizontalement dans le tiers supérieur de l'écran."""
     x = max(0, (screen_w - win_w) // 2)
-    y = max(24, (screen_h // 3) - (win_h // 2))
+    y = max(24, int(screen_h * TOP_RATIO))
     return x, y
 
 
