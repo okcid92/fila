@@ -159,6 +159,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._debounce_id = 0
         self._allow_focus_hide = False
         self._confirm_open = False
+        # Navigation dossier (Tab/→ pour entrer, ←/Backspace pour remonter)
+        self._browse_path: Optional[str] = None
 
         self._build_ui()
         self._bind_events()
@@ -193,6 +195,25 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._sep.add_css_class("spotlight-separator")
         self._sep.set_visible(False)
         shell.append(self._sep)
+
+        # Breadcrumb de navigation dossier (visible uniquement en mode browse)
+        self._browse_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._browse_bar.add_css_class("spotlight-separator")
+        self._browse_bar.set_margin_start(10)
+        self._browse_bar.set_margin_end(10)
+        self._browse_bar.set_margin_top(4)
+        self._browse_bar.set_margin_bottom(2)
+        self._browse_lbl = Gtk.Label(label="", xalign=0, hexpand=True)
+        self._browse_lbl.add_css_class("meta-dim")
+        self._browse_lbl.set_ellipsize(3)
+        back_btn = Gtk.Button.new_from_icon_name("go-previous-symbolic")
+        back_btn.add_css_class("flat")
+        back_btn.set_tooltip_text("Remonter (← ou Retour arrière)")
+        back_btn.connect("clicked", lambda _b: self._browse_up())
+        self._browse_bar.append(back_btn)
+        self._browse_bar.append(self._browse_lbl)
+        self._browse_bar.set_visible(False)
+        shell.append(self._browse_bar)
 
         self._results_list = Gtk.ListBox()
         self._results_list.add_css_class("spotlight-results")
@@ -242,6 +263,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._allow_focus_hide = False
         self._confirm_open = False
         self._clear_error()
+        self._browse_path = None
+        self._browse_bar.set_visible(False)
         self._entry.set_text("")
         self._show_recent_apps()
         self._position_top_center()
@@ -283,7 +306,10 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self._on_quit()
             return True
         if keyval == Gdk.KEY_Escape:
-            self.set_visible(False)
+            if self._browse_path is not None:
+                self._browse_up()
+            else:
+                self.set_visible(False)
             return True
         if keyval == Gdk.KEY_Down:
             self._move_selection(1)
@@ -291,8 +317,20 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if keyval == Gdk.KEY_Up:
             self._move_selection(-1)
             return True
+        # Ctrl+Entrée : ouvrir dans le Finder
+        if ctrl and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self._execute_selected(open_in_finder=True)
+            return True
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
             self._execute_selected()
+            return True
+        # Tab ou → : entrer dans le dossier sélectionné
+        if keyval in (Gdk.KEY_Tab, Gdk.KEY_Right):
+            self._browse_into_selected()
+            return True
+        # ← ou Backspace (hors saisie) : remonter d'un niveau
+        if keyval in (Gdk.KEY_Left, Gdk.KEY_BackSpace) and self._browse_path is not None:
+            self._browse_up()
             return True
         return False
 
@@ -324,6 +362,15 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self._debounce_id = 0
 
         query = entry.get_text().strip()
+
+        # En mode navigation : filtrer le contenu du dossier courant
+        if self._browse_path is not None:
+            if not query:
+                self._show_browse_contents(self._browse_path, token)
+            else:
+                self._run_browse_search(query, token)
+            return
+
         if not query:
             self._show_recent_apps()
             return
@@ -341,6 +388,37 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             return False
         self._run_search(query, token)
         return False
+
+    def _run_browse_search(self, query: str, token: int) -> None:
+        """Filtre le contenu du dossier courant selon la requête."""
+        if self._browse_path is None:
+            return
+        results: list[SpotlightResult] = []
+        q = query.lower()
+        try:
+            entries = sorted(os.scandir(self._browse_path), key=lambda e: (not e.is_dir(), e.name.lower()))
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                if q and q not in entry.name.lower():
+                    continue
+                is_dir = entry.is_dir(follow_symlinks=False)
+                results.append(SpotlightResult(
+                    kind="file",
+                    category="Contenu du dossier",
+                    title=entry.name,
+                    subtitle=entry.path.replace(str(Path.home()), "~", 1),
+                    badge="Dossier" if is_dir else "Fichier",
+                    icon_name="folder-symbolic" if is_dir else "text-x-generic-symbolic",
+                    payload=entry.path,
+                    usage_key=f"file:{entry.path}",
+                    token=token,
+                ))
+                if len(results) >= MAX_RESULTS:
+                    break
+        except PermissionError:
+            pass
+        self._render_results(results)
 
     def _show_recent_apps(self) -> None:
         self._search_token += 1
@@ -586,7 +664,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if idx is not None and 0 <= idx < len(self._current_results):
             self._run_result(self._current_results[idx])
 
-    def _execute_selected(self) -> None:
+    def _execute_selected(self, open_in_finder: bool = False) -> None:
         if not self._current_results:
             return
         selected = self._results_list.get_selected_row()
@@ -595,7 +673,77 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         else:
             idx = self._row_to_result_idx.get(selected.get_index(), 0)
         if 0 <= idx < len(self._current_results):
-            self._run_result(self._current_results[idx])
+            self._run_result(self._current_results[idx], open_in_finder=open_in_finder)
+
+    def _browse_into_selected(self) -> None:
+        """Entre dans le dossier sélectionné (Tab / →)."""
+        if not self._current_results:
+            return
+        selected = self._results_list.get_selected_row()
+        if selected is None:
+            return
+        idx = self._row_to_result_idx.get(selected.get_index())
+        if idx is None or idx >= len(self._current_results):
+            return
+        res = self._current_results[idx]
+        if res.kind == "file" and os.path.isdir(res.payload):
+            self._enter_browse(res.payload)
+
+    def _enter_browse(self, path: str) -> None:
+        """Active le mode navigation sur le dossier `path`."""
+        self._browse_path = path
+        home = str(Path.home())
+        display = path.replace(home, "~", 1)
+        self._browse_lbl.set_text(f"📁  {display}")
+        self._browse_bar.set_visible(True)
+        self._entry.set_text("")
+        self._search_token += 1
+        self._show_browse_contents(path, self._search_token)
+
+    def _browse_up(self) -> None:
+        """Remonte d'un niveau dans la navigation."""
+        if self._browse_path is None:
+            return
+        parent = os.path.dirname(self._browse_path)
+        if parent == self._browse_path or not parent:
+            self._browse_path = None
+            self._browse_bar.set_visible(False)
+            self._show_recent_apps()
+            return
+        self._enter_browse(parent)
+
+    def _show_browse_contents(self, path: str, token: int) -> None:
+        """Affiche le contenu d'un dossier dans la liste Spotlight."""
+        results: list[SpotlightResult] = []
+        try:
+            entries = sorted(os.scandir(path), key=lambda e: (not e.is_dir(), e.name.lower()))
+            for entry in entries[:MAX_RESULTS]:
+                if entry.name.startswith("."):
+                    continue
+                is_dir = entry.is_dir(follow_symlinks=False)
+                results.append(SpotlightResult(
+                    kind="file",
+                    category="Contenu du dossier",
+                    title=entry.name,
+                    subtitle=entry.path.replace(str(Path.home()), "~", 1),
+                    badge="Dossier" if is_dir else "Fichier",
+                    icon_name="folder-symbolic" if is_dir else "text-x-generic-symbolic",
+                    payload=entry.path,
+                    usage_key=f"file:{entry.path}",
+                    token=token,
+                ))
+        except PermissionError:
+            results.append(SpotlightResult(
+                kind="file",
+                category="Erreur",
+                title="Permission refusée",
+                subtitle=path,
+                badge="Erreur",
+                icon_name="dialog-error-symbolic",
+                payload=path,
+                token=token,
+            ))
+        self._render_results(results)
 
     def _confirm_action(self, title: str, message: str, confirm_label: str, on_confirm: Callable[[], None]) -> None:
         self._confirm_open = True
@@ -630,7 +778,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         dialog.set_child(box)
         dialog.present()
 
-    def _run_result(self, res: SpotlightResult) -> None:
+    def _run_result(self, res: SpotlightResult, open_in_finder: bool = False) -> None:
         # Ne jamais exécuter un résultat périmé
         if res.token != self._search_token:
             return
@@ -673,7 +821,18 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         elif res.kind == "file":
             if res.usage_key:
                 self._usage.record(res.usage_key)
-            if os.path.isdir(res.payload) and self._on_open_folder is not None:
+            if open_in_finder:
+                # Ctrl+Entrée : ouvrir dans le Finder
+                target = res.payload if os.path.isdir(res.payload) else os.path.dirname(res.payload)
+                self.set_visible(False)
+                if self._on_open_folder is not None:
+                    self._on_open_folder(target)
+                return
+            if os.path.isdir(res.payload) and self._browse_path is None:
+                # Entrée sur un dossier hors mode browse → entrer dedans
+                self._enter_browse(res.payload)
+            elif os.path.isdir(res.payload) and self._on_open_folder is not None:
+                # En mode browse, Entrée sur un dossier → ouvrir dans le Finder
                 self.set_visible(False)
                 self._on_open_folder(res.payload)
             else:
