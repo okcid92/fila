@@ -1,25 +1,29 @@
 """
 spotlight_window.py — Lanceur rapide flottant inspiré de macOS Spotlight.
 
-Capacités en temps réel (limitées aux 8 meilleurs résultats) :
-- Applications installées (.desktop dans /usr/share/applications et ~/.local/share/applications)
-- Calculatrice sécurisée via le module `ast` (sans `eval()`)
-- Recherche rapide de fichiers locaux dans ~ (ignore les dossiers cachés)
-- Commandes rapides préfixées par `>` exécutées dans un terminal
+Capacités :
+- Index de fichiers locaux en arrière-plan (`FileIndex`) + anti-rebond (90 ms)
+- Classement flou pondéré par la fréquence et la récence d'usage (`UsageStore`)
+- Sections par catégorie : Calculs, Conversions, Commandes, Actions système, Applications, Fichiers
+- Applications récentes affichées à l'ouverture (champ vide)
+- Calculatrice sécurisée AST (`calculator.py`)
+- Conversions d'unités exactes (`spotlight_index.convert_units`)
+- Actions système avec confirmation explicite
+- Commandes `>` exécutées uniquement après validation explicite
+- Résultats périmés jamais exécutables (jeton de génération)
+- Sélection conservée lorsque les résultats de fichiers arrivent
+- Aucune erreur avalée en silence
 """
 
 from __future__ import annotations
 
-import ast
 import configparser
-import math
-import operator
 import os
-import re
+import subprocess
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
 import gi
 
@@ -27,114 +31,17 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
+from calculator import safe_calculate
 from file_ops import open_with_default_app, run_command_in_terminal
+from spotlight_index import FileIndex, UsageStore, convert_units, fuzzy_score
+from x11_window import position_window_top_center_x11
 
 MAX_RESULTS = 8
-MAX_FILE_SCAN_DEPTH = 4
-IGNORED_DIRS = {
-    ".git",
-    ".cache",
-    ".config",
-    ".local",
-    ".mozilla",
-    ".npm",
-    ".venv",
-    "__pycache__",
-    "node_modules",
-    "venv",
-}
-
-# Opérateurs autorisés pour la calculatrice AST sécurisée
-_BIN_OPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.FloorDiv: operator.floordiv,
-    ast.Mod: operator.mod,
-    ast.Pow: operator.pow,
-}
-
-_UNARY_OPS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
-    ast.UAdd: operator.pos,
-    ast.USub: operator.neg,
-}
-
-_SAFE_FUNCS: dict[str, Callable[..., Any]] = {
-    "abs": abs,
-    "round": round,
-    "sqrt": math.sqrt,
-    "sin": math.sin,
-    "cos": math.cos,
-    "tan": math.tan,
-    "log": math.log,
-    "log10": math.log10,
-    "floor": math.floor,
-    "ceil": math.ceil,
-}
-
-_SAFE_CONSTS: dict[str, float] = {
-    "pi": math.pi,
-    "e": math.e,
-}
-
-_MATH_HINT_RE = re.compile(r"^[\d\s+\-*/()%.,^a-zA-Z_]+$")
-
-
-def safe_calculate(expression: str) -> Optional[str]:
-    """Évalue une expression mathématique via AST de façon sécurisée."""
-    raw = expression.strip()
-    if not raw or len(raw) > 120:
-        return None
-    if not _MATH_HINT_RE.match(raw):
-        return None
-    # Éviter de considérer un simple mot ou un seul nombre comme un calcul
-    if not any(ch in raw for ch in "+-*/%(") and not any(fn in raw for fn in _SAFE_FUNCS):
-        return None
-
-    normalized = raw.replace("^", "**").replace(",", ".")
-
-    def _eval(node: ast.AST) -> float:
-        if isinstance(node, ast.Expression):
-            return _eval(node.body)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-            return float(node.value)
-        if isinstance(node, ast.Name) and node.id in _SAFE_CONSTS:
-            return _SAFE_CONSTS[node.id]
-        if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
-            left = _eval(node.left)
-            right = _eval(node.right)
-            if isinstance(node.op, ast.Pow) and abs(right) > 1000:
-                raise ValueError("Exposant trop grand")
-            return float(_BIN_OPS[type(node.op)](left, right))
-        if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY_OPS:
-            return float(_UNARY_OPS[type(node.op)](_eval(node.operand)))
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id in _SAFE_FUNCS
-            and not node.keywords
-        ):
-            args = [_eval(arg) for arg in node.args]
-            return float(_SAFE_FUNCS[node.func.id](*args))
-        raise ValueError("Expression non autorisée")
-
-    try:
-        tree = ast.parse(normalized, mode="eval")
-        value = _eval(tree)
-        if math.isnan(value) or math.isinf(value):
-            return None
-        if abs(value - round(value)) < 1e-12:
-            return str(int(round(value)))
-        return f"{value:.10g}"
-    except Exception:
-        return None
+DEBOUNCE_MS = 90
 
 
 @dataclass
 class DesktopApp:
-    """Entrée d'application issue d'un fichier .desktop."""
-
     name: str
     comment: str
     icon_name: str
@@ -144,18 +51,26 @@ class DesktopApp:
 
 @dataclass
 class SpotlightResult:
-    """Résultat unifié affiché dans la liste Spotlight."""
-
-    kind: str  # "calc" | "cmd" | "app" | "file"
+    kind: str  # "calc" | "conv" | "cmd" | "system" | "app" | "file"
+    category: str
     title: str
     subtitle: str
     badge: str
     icon_name: str
     payload: str
+    usage_key: str = ""
+    token: int = 0
+
+
+_SYSTEM_ACTIONS: list[tuple[str, str, str, list[str]]] = [
+    ("Verrouiller l'écran", "Verrouille la session Xfce", "system-lock-screen-symbolic", ["xflock4"]),
+    ("Mettre en veille", "Suspendre l'ordinateur", "system-suspend-symbolic", ["systemctl", "suspend"]),
+    ("Redémarrer", "Redémarrer le système", "system-reboot-symbolic", ["systemctl", "reboot"]),
+    ("Éteindre", "Arrêter le système", "system-shutdown-symbolic", ["systemctl", "poweroff"]),
+]
 
 
 def _scan_desktop_apps() -> list[DesktopApp]:
-    """Scanne les fichiers .desktop système et utilisateur."""
     search_dirs = [
         Path.home() / ".local" / "share" / "applications",
         Path("/usr/share/applications"),
@@ -179,13 +94,10 @@ def _scan_desktop_apps() -> list[DesktopApp]:
             if "Desktop Entry" not in parser:
                 continue
             section = parser["Desktop Entry"]
-            if section.get("NoDisplay", "").lower() == "true":
-                continue
-            if section.get("Hidden", "").lower() == "true":
+            if section.get("NoDisplay", "").lower() == "true" or section.get("Hidden", "").lower() == "true":
                 continue
             if section.get("Type", "Application") != "Application":
                 continue
-
             name = section.get("Name[fr]") or section.get("Name")
             if not name:
                 continue
@@ -193,81 +105,20 @@ def _scan_desktop_apps() -> list[DesktopApp]:
             if key in seen_names:
                 continue
             seen_names.add(key)
-
             comment = section.get("Comment[fr]") or section.get("Comment") or ""
             icon_name = section.get("Icon") or "application-x-executable"
             keywords = section.get("Keywords", "")
-            search_blob = f"{name} {comment} {keywords} {desktop_file.stem}".lower()
-
             apps.append(
                 DesktopApp(
                     name=name,
                     comment=comment,
                     icon_name=icon_name,
                     desktop_path=str(desktop_file),
-                    search_blob=search_blob,
+                    search_blob=f"{name} {comment} {keywords} {desktop_file.stem}".lower(),
                 )
             )
-
     apps.sort(key=lambda a: a.name.lower())
     return apps
-
-
-def _search_home_files(query: str, cancel_event: threading.Event, limit: int = MAX_RESULTS) -> list[SpotlightResult]:
-    """Recherche rapide de fichiers dans ~ en ignorant les dossiers cachés."""
-    q = query.lower()
-    home = str(Path.home())
-    results: list[SpotlightResult] = []
-    home_depth = home.rstrip(os.sep).count(os.sep)
-
-    for root, dirs, files in os.walk(home, topdown=True):
-        if cancel_event.is_set():
-            return []
-
-        depth = root.rstrip(os.sep).count(os.sep) - home_depth
-        if depth >= MAX_FILE_SCAN_DEPTH:
-            dirs[:] = []
-        else:
-            # Ignorer dossiers cachés et dossiers lourds
-            dirs[:] = [
-                d for d in dirs if not d.startswith(".") and d not in IGNORED_DIRS
-            ]
-
-        for dname in dirs:
-            if q in dname.lower():
-                full = os.path.join(root, dname)
-                results.append(
-                    SpotlightResult(
-                        kind="file",
-                        title=dname,
-                        subtitle=full.replace(home, "~", 1),
-                        badge="Dossier",
-                        icon_name="folder-symbolic",
-                        payload=full,
-                    )
-                )
-                if len(results) >= limit:
-                    return results
-
-        for fname in files:
-            if fname.startswith("."):
-                continue
-            if q in fname.lower():
-                full = os.path.join(root, fname)
-                results.append(
-                    SpotlightResult(
-                        kind="file",
-                        title=fname,
-                        subtitle=full.replace(home, "~", 1),
-                        badge="Fichier",
-                        icon_name="text-x-generic-symbolic",
-                        payload=full,
-                    )
-                )
-                if len(results) >= limit:
-                    return results
-
-    return results
 
 
 class SpotlightWindow(Gtk.ApplicationWindow):
@@ -278,6 +129,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         app: Gtk.Application,
         dark_theme: bool = False,
         on_open_folder: Optional[Callable[[str], None]] = None,
+        on_quit: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(
             application=app,
@@ -293,17 +145,27 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self.add_css_class("dark-theme")
 
         self._on_open_folder = on_open_folder
+        self._on_quit = on_quit
+        self._dark_theme = dark_theme
+
         self._apps: list[DesktopApp] = []
+        self._apps_by_path: dict[str, DesktopApp] = {}
+        self._file_index = FileIndex()
+        self._usage = UsageStore()
+
         self._current_results: list[SpotlightResult] = []
-        self._search_cancel = threading.Event()
+        self._row_to_result_idx: dict[int, int] = {}
         self._search_token = 0
+        self._debounce_id = 0
         self._allow_focus_hide = False
+        self._confirm_open = False
 
         self._build_ui()
         self._bind_events()
 
-        # Indexation initiale des applications .desktop en arrière-plan
+        # Indexation initiale en arrière-plan (apps + fichiers locaux)
         threading.Thread(target=self._load_apps_bg, daemon=True).start()
+        self._file_index.rebuild_async()
 
     def _build_ui(self) -> None:
         shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -311,7 +173,6 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         shell.set_size_request(620, -1)
         self.set_child(shell)
 
-        # Barre de saisie principale
         entry_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         search_icon = Gtk.Image.new_from_icon_name("system-search-symbolic")
         search_icon.set_pixel_size(22)
@@ -321,15 +182,13 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
         self._entry = Gtk.SearchEntry()
         self._entry.add_css_class("spotlight-entry")
-        self._entry.set_placeholder_text("Applications, fichiers, calculs ou > commande…")
+        self._entry.set_placeholder_text("Applications, fichiers, calculs, conversions ou > commande…")
         self._entry.set_hexpand(True)
         self._entry.connect("search-changed", self._on_search_changed)
         self._entry.connect("activate", self._on_entry_activate)
         entry_row.append(self._entry)
-
         shell.append(entry_row)
 
-        # Séparateur + liste des résultats (masqués quand vide)
         self._sep = Gtk.Box()
         self._sep.add_css_class("spotlight-separator")
         self._sep.set_visible(False)
@@ -338,17 +197,25 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._results_list = Gtk.ListBox()
         self._results_list.add_css_class("spotlight-results")
         self._results_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self._results_list.set_activate_on_single_click(False)
         self._results_list.connect("row-activated", self._on_row_activated)
         self._results_list.set_visible(False)
         shell.append(self._results_list)
+
+        self._error_label = Gtk.Label(label="", xalign=0, wrap=True)
+        self._error_label.add_css_class("permission-error-label")
+        self._error_label.set_margin_start(12)
+        self._error_label.set_margin_end(12)
+        self._error_label.set_margin_top(6)
+        self._error_label.set_margin_bottom(4)
+        self._error_label.set_visible(False)
+        shell.append(self._error_label)
 
     def _bind_events(self) -> None:
         key_ctrl = Gtk.EventControllerKey()
         key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         key_ctrl.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key_ctrl)
-
-        # Masquer Spotlight en cas de perte de focus
         self.connect("notify::is-active", self._on_active_changed)
 
     def _load_apps_bg(self) -> None:
@@ -357,18 +224,30 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
     def _set_apps(self, apps: list[DesktopApp]) -> bool:
         self._apps = apps
+        self._apps_by_path = {a.desktop_path: a for a in apps}
         return False
 
-    def show_spotlight(self) -> None:
-        """Affiche Spotlight, réinitialise le champ et donne le focus."""
-        self._allow_focus_hide = False
-        self._entry.set_text("")
-        self._clear_results()
+    def _position_top_center(self) -> None:
+        """Applique le centrage X11 (python3-xlib) après mapping de la fenêtre."""
         self.set_default_size(640, -1)
+
+        def apply_x11() -> bool:
+            if self.get_visible():
+                position_window_top_center_x11("Spotlight", 640, 90)
+            return False
+
+        GLib.timeout_add(30, apply_x11)
+
+    def show_spotlight(self) -> None:
+        self._allow_focus_hide = False
+        self._confirm_open = False
+        self._clear_error()
+        self._entry.set_text("")
+        self._show_recent_apps()
+        self._position_top_center()
         self.present()
         self._entry.grab_focus()
 
-        # Laisser le gestionnaire de fenêtres finir le focus avant d'activer l'auto-hide
         def enable_hide() -> bool:
             self._allow_focus_hide = True
             return False
@@ -382,13 +261,14 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self.show_spotlight()
 
     def set_dark_theme(self, enabled: bool) -> None:
+        self._dark_theme = enabled
         if enabled:
             self.add_css_class("dark-theme")
         else:
             self.remove_css_class("dark-theme")
 
     def _on_active_changed(self, _win: Gtk.Window, _pspec: object) -> None:
-        if self._allow_focus_hide and not self.is_active() and self.get_visible():
+        if self._allow_focus_hide and not self._confirm_open and not self.is_active() and self.get_visible():
             self.set_visible(False)
 
     def _on_key_pressed(
@@ -396,12 +276,15 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         _ctrl: Gtk.EventControllerKey,
         keyval: int,
         _keycode: int,
-        _state: Gdk.ModifierType,
+        state: Gdk.ModifierType,
     ) -> bool:
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        if ctrl and keyval in (Gdk.KEY_q, Gdk.KEY_Q) and self._on_quit:
+            self._on_quit()
+            return True
         if keyval == Gdk.KEY_Escape:
             self.set_visible(False)
             return True
-
         if keyval == Gdk.KEY_Down:
             self._move_selection(1)
             return True
@@ -414,117 +297,207 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         return False
 
     def _move_selection(self, delta: int) -> None:
-        count = len(self._current_results)
-        if count == 0:
+        selectable_rows = sorted(self._row_to_result_idx.keys())
+        if not selectable_rows:
             return
         selected = self._results_list.get_selected_row()
-        if selected is None:
-            idx = 0 if delta > 0 else count - 1
+        if selected is None or selected.get_index() not in self._row_to_result_idx:
+            target_row_idx = selectable_rows[0] if delta > 0 else selectable_rows[-1]
         else:
-            idx = (selected.get_index() + delta) % count
-        target = self._results_list.get_row_at_index(idx)
+            pos = selectable_rows.index(selected.get_index())
+            target_row_idx = selectable_rows[(pos + delta) % len(selectable_rows)]
+        target = self._results_list.get_row_at_index(target_row_idx)
         if target is not None:
             self._results_list.select_row(target)
 
+    # ------------------------------------------------------------------
+    # Recherche avec anti-rebond et résultats par catégorie
+    # ------------------------------------------------------------------
+
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
-        query = entry.get_text().strip()
-        self._search_cancel.set()
+        self._clear_error()
         self._search_token += 1
         token = self._search_token
 
+        if self._debounce_id:
+            GLib.source_remove(self._debounce_id)
+            self._debounce_id = 0
+
+        query = entry.get_text().strip()
         if not query:
-            self._clear_results()
+            self._show_recent_apps()
             return
 
-        instant_results: list[SpotlightResult] = []
+        # Les commandes, calculs et conversions sont instantanés
+        if query.startswith(">"):
+            self._run_search(query, token)
+            return
 
-        # 1. Commande rapide préfixée par '>'
+        self._debounce_id = GLib.timeout_add(DEBOUNCE_MS, self._run_debounced_search, query, token)
+
+    def _run_debounced_search(self, query: str, token: int) -> bool:
+        self._debounce_id = 0
+        if token != self._search_token:
+            return False
+        self._run_search(query, token)
+        return False
+
+    def _show_recent_apps(self) -> None:
+        self._search_token += 1
+        token = self._search_token
+        recent_keys = self._usage.recent_keys(prefix="app:", limit=5)
+        recents: list[SpotlightResult] = []
+        for key in recent_keys:
+            path = key[4:]
+            app = self._apps_by_path.get(path)
+            if app is not None:
+                recents.append(
+                    SpotlightResult(
+                        kind="app",
+                        category="Applications récentes",
+                        title=app.name,
+                        subtitle=app.comment or app.desktop_path,
+                        badge="Récent",
+                        icon_name=app.icon_name,
+                        payload=app.desktop_path,
+                        usage_key=key,
+                        token=token,
+                    )
+                )
+        self._render_results(recents)
+
+    def _run_search(self, query: str, token: int) -> None:
+        if token != self._search_token:
+            return
+
+        results: list[SpotlightResult] = []
+
+        # 1. Commande shell (nécessite confirmation explicite)
         if query.startswith(">"):
             cmd = query[1:].strip()
             if cmd:
-                instant_results.append(
+                results.append(
                     SpotlightResult(
                         kind="cmd",
+                        category="Commandes",
                         title=f"Exécuter : {cmd}",
-                        subtitle="Ouvrir dans le terminal",
+                        subtitle="Confirmation demandée avant lancement dans le terminal",
                         badge="Commande",
                         icon_name="utilities-terminal-symbolic",
                         payload=cmd,
+                        token=token,
                     )
                 )
-            self._render_results(instant_results)
+            self._render_results(results)
             return
 
-        # 2. Calculatrice intégrée sécurisée (AST)
+        # 2. Calculatrice sécurisée AST
         calc_value = safe_calculate(query)
         if calc_value is not None:
-            instant_results.append(
+            results.append(
                 SpotlightResult(
                     kind="calc",
+                    category="Calculs",
                     title=f"= {calc_value}",
-                    subtitle=f"{query}  •  Entrée pour copier le résultat",
+                    subtitle=f"{query}  •  Entrée pour copier",
                     badge="Calcul",
                     icon_name="accessories-calculator-symbolic",
                     payload=calc_value,
+                    token=token,
                 )
             )
 
-        # 3. Applications installées (.desktop)
-        q_low = query.lower()
-        app_matches: list[SpotlightResult] = []
-        # Prioriser celles qui commencent par la requête
-        starts = [a for a in self._apps if a.name.lower().startswith(q_low)]
-        contains = [a for a in self._apps if a not in starts and q_low in a.search_blob]
-        for app in (starts + contains)[:MAX_RESULTS]:
-            app_matches.append(
+        # 3. Conversions d'unités
+        conv_value = convert_units(query)
+        if conv_value is not None:
+            results.append(
+                SpotlightResult(
+                    kind="conv",
+                    category="Conversions",
+                    title=f"= {conv_value}",
+                    subtitle=f"{query}  •  Entrée pour copier",
+                    badge="Conversion",
+                    icon_name="accessories-calculator-symbolic",
+                    payload=conv_value,
+                    token=token,
+                )
+            )
+
+        # 4. Actions système (confirmation explicite)
+        for label, desc, icon_name, cmd in _SYSTEM_ACTIONS:
+            score = fuzzy_score(query, label)
+            if score >= 250:
+                results.append(
+                    SpotlightResult(
+                        kind="system",
+                        category="Actions système",
+                        title=label,
+                        subtitle=desc,
+                        badge="Système",
+                        icon_name=icon_name,
+                        payload="|".join(cmd),
+                        token=token,
+                    )
+                )
+
+        # 5. Applications classées par pertinence floue + fréquence d'usage
+        scored_apps: list[tuple[int, DesktopApp]] = []
+        for app in self._apps:
+            s_name = fuzzy_score(query, app.name)
+            s_blob = fuzzy_score(query, app.search_blob) // 2
+            score = max(s_name, s_blob)
+            if score > 0:
+                score += self._usage.bonus(f"app:{app.desktop_path}")
+                scored_apps.append((score, app))
+        scored_apps.sort(key=lambda pair: (-pair[0], pair[1].name.lower()))
+        for _, app in scored_apps[:MAX_RESULTS]:
+            results.append(
                 SpotlightResult(
                     kind="app",
+                    category="Applications",
                     title=app.name,
                     subtitle=app.comment or app.desktop_path,
                     badge="App",
                     icon_name=app.icon_name,
                     payload=app.desktop_path,
+                    usage_key=f"app:{app.desktop_path}",
+                    token=token,
                 )
             )
 
-        combined = (instant_results + app_matches)[:MAX_RESULTS]
-        self._render_results(combined)
+        # 6. Fichiers depuis l'index en mémoire (instantané, non bloquant)
+        remaining = max(0, MAX_RESULTS - len(results))
+        if len(query) >= 2 and remaining > 0 and self._file_index.ready:
+            home = str(Path.home())
+            for fitem in self._file_index.search(query, limit=remaining, usage=self._usage):
+                results.append(
+                    SpotlightResult(
+                        kind="file",
+                        category="Fichiers",
+                        title=fitem.name,
+                        subtitle=fitem.path.replace(home, "~", 1),
+                        badge="Dossier" if fitem.is_dir else "Fichier",
+                        icon_name="folder-symbolic" if fitem.is_dir else "text-x-generic-symbolic",
+                        payload=fitem.path,
+                        usage_key=f"file:{fitem.path}",
+                        token=token,
+                    )
+                )
 
-        # 4. Recherche de fichiers locaux en arrière-plan (si au moins 2 caractères)
-        if len(query) >= 2 and len(combined) < MAX_RESULTS:
-            remaining = MAX_RESULTS - len(combined)
-            cancel = threading.Event()
-            self._search_cancel = cancel
-
-            def file_worker() -> None:
-                found = _search_home_files(query, cancel, limit=remaining)
-                if not cancel.is_set() and found:
-                    GLib.idle_add(self._append_file_results, token, combined, found)
-
-            threading.Thread(target=file_worker, daemon=True).start()
-
-    def _append_file_results(
-        self,
-        token: int,
-        base_results: list[SpotlightResult],
-        file_results: list[SpotlightResult],
-    ) -> bool:
-        if token != self._search_token:
-            return False
-        self._render_results((base_results + file_results)[:MAX_RESULTS])
-        return False
-
-    def _clear_results(self) -> None:
-        self._current_results = []
-        row = self._results_list.get_row_at_index(0)
-        while row is not None:
-            self._results_list.remove(row)
-            row = self._results_list.get_row_at_index(0)
-        self._sep.set_visible(False)
-        self._results_list.set_visible(False)
+        self._render_results(results[:MAX_RESULTS])
 
     def _render_results(self, results: list[SpotlightResult]) -> None:
+        # Préserver la sélection courante si l'élément est toujours présent
+        prev_key: Optional[tuple[str, str]] = None
+        selected = self._results_list.get_selected_row()
+        if selected is not None:
+            prev_idx = self._row_to_result_idx.get(selected.get_index())
+            if prev_idx is not None and 0 <= prev_idx < len(self._current_results):
+                pr = self._current_results[prev_idx]
+                prev_key = (pr.kind, pr.payload)
+
         self._current_results = results[:MAX_RESULTS]
+        self._row_to_result_idx.clear()
 
         row = self._results_list.get_row_at_index(0)
         while row is not None:
@@ -536,10 +509,25 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self._results_list.set_visible(False)
             return
 
-        for res in self._current_results:
+        last_category: Optional[str] = None
+        row_idx = 0
+        target_row_idx: Optional[int] = None
+
+        for res_idx, res in enumerate(self._current_results):
+            if res.category != last_category:
+                last_category = res.category
+                hdr_row = Gtk.ListBoxRow()
+                hdr_row.set_selectable(False)
+                hdr_row.set_activatable(False)
+                hdr_row.add_css_class("spotlight-section-row")
+                hdr_lbl = Gtk.Label(label=res.category.upper(), xalign=0)
+                hdr_lbl.add_css_class("spotlight-section-title")
+                hdr_row.set_child(hdr_lbl)
+                self._results_list.append(hdr_row)
+                row_idx += 1
+
             lrow = Gtk.ListBoxRow()
             hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-
             icon = Gtk.Image.new_from_icon_name(res.icon_name)
             icon.set_pixel_size(24)
             hbox.append(icon)
@@ -562,48 +550,149 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
             lrow.set_child(hbox)
             self._results_list.append(lrow)
+            self._row_to_result_idx[row_idx] = res_idx
+            if target_row_idx is None:
+                target_row_idx = row_idx
+            if prev_key is not None and (res.kind, res.payload) == prev_key:
+                target_row_idx = row_idx
+            row_idx += 1
 
         self._sep.set_visible(True)
         self._results_list.set_visible(True)
 
-        first = self._results_list.get_row_at_index(0)
-        if first is not None:
-            self._results_list.select_row(first)
+        if target_row_idx is not None:
+            target_row = self._results_list.get_row_at_index(target_row_idx)
+            if target_row is not None:
+                self._results_list.select_row(target_row)
+
+    # ------------------------------------------------------------------
+    # Exécution & confirmations explicites
+    # ------------------------------------------------------------------
+
+    def _show_error(self, message: str) -> None:
+        self._error_label.set_text(message)
+        self._error_label.set_visible(True)
+        self.present()
+
+    def _clear_error(self) -> None:
+        self._error_label.set_text("")
+        self._error_label.set_visible(False)
 
     def _on_entry_activate(self, _entry: Gtk.SearchEntry) -> None:
         self._execute_selected()
 
     def _on_row_activated(self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
-        idx = row.get_index()
-        if 0 <= idx < len(self._current_results):
+        idx = self._row_to_result_idx.get(row.get_index())
+        if idx is not None and 0 <= idx < len(self._current_results):
             self._run_result(self._current_results[idx])
 
     def _execute_selected(self) -> None:
         if not self._current_results:
             return
-        row = self._results_list.get_selected_row()
-        idx = row.get_index() if row is not None else 0
+        selected = self._results_list.get_selected_row()
+        if selected is None:
+            idx = 0
+        else:
+            idx = self._row_to_result_idx.get(selected.get_index(), 0)
         if 0 <= idx < len(self._current_results):
             self._run_result(self._current_results[idx])
 
-    def _run_result(self, res: SpotlightResult) -> None:
-        self.set_visible(False)
+    def _confirm_action(self, title: str, message: str, confirm_label: str, on_confirm: Callable[[], None]) -> None:
+        self._confirm_open = True
+        dialog = Gtk.Window(title=title, transient_for=self, modal=True, default_width=400, resizable=False)
+        dialog.add_css_class("mac-window")
+        if self._dark_theme:
+            dialog.add_css_class("dark-theme")
 
-        if res.kind == "calc":
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(18)
+        box.set_margin_bottom(16)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+        box.append(Gtk.Label(label=message, xalign=0, wrap=True))
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        cancel_btn = Gtk.Button(label="Annuler")
+        ok_btn = Gtk.Button(label=confirm_label)
+        ok_btn.add_css_class("suggested-action")
+
+        def close_dlg() -> None:
+            self._confirm_open = False
+            dialog.close()
+
+        cancel_btn.connect("clicked", lambda _b: close_dlg())
+        ok_btn.connect("clicked", lambda _b: (close_dlg(), on_confirm()))
+        dialog.connect("close-request", lambda _w: (setattr(self, "_confirm_open", False), False)[1])
+
+        btns.append(cancel_btn)
+        btns.append(ok_btn)
+        box.append(btns)
+        dialog.set_child(box)
+        dialog.present()
+
+    def _run_result(self, res: SpotlightResult) -> None:
+        # Ne jamais exécuter un résultat périmé
+        if res.token != self._search_token:
+            return
+        self._clear_error()
+
+        if res.kind in ("calc", "conv"):
             display = Gdk.Display.get_default()
             if display is not None:
                 display.get_clipboard().set(res.payload)
+                self.set_visible(False)
+            else:
+                self._show_error("Impossible d'accéder au presse-papiers système.")
         elif res.kind == "cmd":
-            run_command_in_terminal(res.payload)
+            self._confirm_action(
+                title="Exécuter une commande",
+                message=f"Voulez-vous exécuter cette commande dans un terminal ?\n\n{res.payload}",
+                confirm_label="Exécuter",
+                on_confirm=lambda: self._launch_cmd(res.payload),
+            )
+        elif res.kind == "system":
+            cmd_parts = res.payload.split("|")
+            self._confirm_action(
+                title=res.title,
+                message=f"Confirmer l'action système : {res.title} ?",
+                confirm_label="Confirmer",
+                on_confirm=lambda: self._launch_system(cmd_parts, res.title),
+            )
         elif res.kind == "app":
             try:
                 app_info = Gio.DesktopAppInfo.new_from_filename(res.payload)
-                if app_info is not None:
-                    app_info.launch([], None)
-            except Exception:
-                pass
+                if app_info is None:
+                    self._show_error(f"Application invalide : {res.title}")
+                    return
+                app_info.launch([], None)
+                if res.usage_key:
+                    self._usage.record(res.usage_key)
+                self.set_visible(False)
+            except Exception as exc:
+                self._show_error(f"Échec du lancement de {res.title} : {exc}")
         elif res.kind == "file":
+            if res.usage_key:
+                self._usage.record(res.usage_key)
             if os.path.isdir(res.payload) and self._on_open_folder is not None:
+                self.set_visible(False)
                 self._on_open_folder(res.payload)
             else:
-                open_with_default_app(res.payload)
+                ok, err = open_with_default_app(res.payload)
+                if ok:
+                    self.set_visible(False)
+                else:
+                    self._show_error(err)
+
+    def _launch_cmd(self, cmd: str) -> None:
+        ok, err = run_command_in_terminal(cmd)
+        if ok:
+            self.set_visible(False)
+        else:
+            self._show_error(err)
+
+    def _launch_system(self, cmd_parts: list[str], label: str) -> None:
+        try:
+            subprocess.Popen(cmd_parts, start_new_session=True)
+            self.set_visible(False)
+        except Exception as exc:
+            self._show_error(f"Impossible d'exécuter « {label} » : {exc}")

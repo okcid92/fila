@@ -1,32 +1,63 @@
 /* ==========================================================================
-   Kali macOS Suite — Feuille de style GTK4 (Clair & Sombre)
-   Esthétique épurée inspirée de macOS (coins arrondis, accent #007AFF)
+   Kali macOS Suite — Design system GTK4 (Clair & Sombre)
+   Variables de couleur communes via @define-color (compatible GTK 4.10–4.24)
    ========================================================================== */
 
+@define-color mac_accent #007aff;
+@define-color mac_accent_dark #0a84ff;
+@define-color mac_danger #ff3b30;
+
+/* Palette claire */
+@define-color bg_window #f6f6f7;
+@define-color bg_header #ececef;
+@define-color bg_sidebar rgba(235, 236, 240, 0.94);
+@define-color bg_surface #ffffff;
+@define-color bg_preview #fafafa;
+@define-color bg_status #f2f2f4;
+@define-color bg_control rgba(0, 0, 0, 0.055);
+@define-color bg_hover rgba(0, 0, 0, 0.065);
+@define-color border_subtle rgba(0, 0, 0, 0.09);
+@define-color fg_primary #1d1d1f;
+@define-color fg_secondary #6e6e73;
+
+/* Palette sombre */
+@define-color bg_window_dark #1e1e1e;
+@define-color bg_header_dark #2b2b2e;
+@define-color bg_sidebar_dark rgba(38, 38, 42, 0.95);
+@define-color bg_surface_dark #1c1c1e;
+@define-color bg_preview_dark #222225;
+@define-color bg_status_dark #262629;
+@define-color bg_control_dark rgba(255, 255, 255, 0.09);
+@define-color bg_hover_dark rgba(255, 255, 255, 0.09);
+@define-color border_subtle_dark rgba(255, 255, 255, 0.10);
+@define-color fg_primary_dark #f5f5f7;
+@define-color fg_secondary_dark #98989d;
+
+/* ---------- Fenêtres principales ---------- */
 window.mac-window {
-    background-color: #f6f6f7;
-    color: #1d1d1f;
+    background-color: @bg_window;
+    color: @fg_primary;
     font-family: "Inter", "SF Pro Text", "Cantarell", "Noto Sans", sans-serif;
     font-size: 13px;
 }
 
 window.mac-window.dark-theme {
-    background-color: #1e1e1e;
-    color: #f5f5f7;
+    background-color: @bg_window_dark;
+    color: @fg_primary_dark;
 }
 
 /* ---------- HeaderBar ---------- */
 headerbar.mac-headerbar {
-    background: #ececef;
-    border-bottom: 1px solid rgba(0, 0, 0, 0.10);
+    background: @bg_header;
+    border-bottom: 1px solid @border_subtle;
     box-shadow: none;
     min-height: 46px;
     padding: 4px 10px;
 }
 
 window.dark-theme headerbar.mac-headerbar {
-    background: #2b2b2e;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    background: @bg_header_dark;
+    border-bottom: 1px solid @border_subtle_dark;
 }
 
 headerbar.mac-headerbar button {
@@ -37,33 +68,45 @@ headerbar.mac-headerbar button {
     border: 1px solid transparent;
     background: transparent;
     color: inherit;
-    transition: background-color 120ms ease;
+    transition: background-color 120ms ease, border-color 120ms ease;
 }
 
 headerbar.mac-headerbar button:hover {
-    background: rgba(0, 0, 0, 0.07);
+    background: @bg_hover;
 }
 
 window.dark-theme headerbar.mac-headerbar button:hover {
-    background: rgba(255, 255, 255, 0.10);
+    background: @bg_hover_dark;
+}
+
+headerbar.mac-headerbar button:focus-visible {
+    outline: 2px solid @mac_accent;
+    outline-offset: 1px;
 }
 
 headerbar.mac-headerbar button:checked,
 headerbar.mac-headerbar button.toggle:checked {
     background: rgba(0, 122, 255, 0.16);
-    color: #007aff;
+    color: @mac_accent;
     border-color: rgba(0, 122, 255, 0.25);
 }
 
-/* ---------- Fil d'Ariane (Breadcrumb) ---------- */
+window.dark-theme headerbar.mac-headerbar button:checked,
+window.dark-theme headerbar.mac-headerbar button.toggle:checked {
+    background: rgba(10, 132, 255, 0.28);
+    color: #64d2ff;
+    border-color: rgba(10, 132, 255, 0.35);
+}
+
+/* ---------- Fil d'Ariane ---------- */
 .breadcrumb-bar {
-    background: rgba(0, 0, 0, 0.045);
+    background: @bg_control;
     border-radius: 8px;
     padding: 2px 4px;
 }
 
 window.dark-theme .breadcrumb-bar {
-    background: rgba(255, 255, 255, 0.08);
+    background: @bg_control_dark;
 }
 
 button.breadcrumb-segment {
@@ -74,28 +117,26 @@ button.breadcrumb-segment {
     font-weight: 500;
     background: transparent;
     border: none;
-    color: #3a3a3c;
+    color: @fg_primary;
+    opacity: 0.82;
 }
 
 window.dark-theme button.breadcrumb-segment {
-    color: #e5e5ea;
+    color: @fg_primary_dark;
 }
 
 button.breadcrumb-segment:hover {
-    background: rgba(0, 0, 0, 0.08);
+    background: @bg_hover;
+    opacity: 1;
 }
 
 window.dark-theme button.breadcrumb-segment:hover {
-    background: rgba(255, 255, 255, 0.14);
+    background: @bg_hover_dark;
 }
 
 button.breadcrumb-segment.current {
     font-weight: 600;
-    color: #1d1d1f;
-}
-
-window.dark-theme button.breadcrumb-segment.current {
-    color: #ffffff;
+    opacity: 1;
 }
 
 .breadcrumb-sep {
@@ -104,16 +145,16 @@ window.dark-theme button.breadcrumb-segment.current {
     margin: 0 1px;
 }
 
-/* ---------- Barre latérale (Sidebar) ---------- */
+/* ---------- Barre latérale (Favoris) ---------- */
 .mac-sidebar {
-    background: rgba(235, 236, 240, 0.92);
-    border-right: 1px solid rgba(0, 0, 0, 0.09);
+    background: @bg_sidebar;
+    border-right: 1px solid @border_subtle;
     padding: 10px 8px;
 }
 
 window.dark-theme .mac-sidebar {
-    background: rgba(38, 38, 42, 0.94);
-    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    background: @bg_sidebar_dark;
+    border-right: 1px solid @border_subtle_dark;
 }
 
 .sidebar-section-title {
@@ -121,12 +162,12 @@ window.dark-theme .mac-sidebar {
     font-weight: 700;
     letter-spacing: 0.4px;
     text-transform: uppercase;
-    color: #6e6e73;
-    padding: 8px 10px 4px 10px;
+    color: @fg_secondary;
+    padding: 6px 8px 4px 8px;
 }
 
 window.dark-theme .sidebar-section-title {
-    color: #98989d;
+    color: @fg_secondary_dark;
 }
 
 list.sidebar-list {
@@ -141,16 +182,16 @@ list.sidebar-list row {
 }
 
 list.sidebar-list row:hover {
-    background: rgba(0, 0, 0, 0.06);
+    background: @bg_hover;
 }
 
 window.dark-theme list.sidebar-list row:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: @bg_hover_dark;
 }
 
 list.sidebar-list row:selected {
     background: rgba(0, 122, 255, 0.16);
-    color: #007aff;
+    color: @mac_accent;
     font-weight: 600;
 }
 
@@ -159,52 +200,57 @@ window.dark-theme list.sidebar-list row:selected {
     color: #64d2ff;
 }
 
-/* ---------- Vue en Colonnes (Miller Columns) ---------- */
+/* ---------- Colonnes Miller (Gtk.ListView) ---------- */
 .miller-columns-container {
-    background: #ffffff;
+    background: @bg_surface;
 }
 
 window.dark-theme .miller-columns-container {
-    background: #1c1c1e;
+    background: @bg_surface_dark;
 }
 
 .miller-column {
-    background: #ffffff;
-    border-right: 1px solid rgba(0, 0, 0, 0.09);
+    background: @bg_surface;
+    border-right: 1px solid @border_subtle;
     min-width: 230px;
 }
 
 window.dark-theme .miller-column {
-    background: #1c1c1e;
-    border-right: 1px solid rgba(255, 255, 255, 0.09);
+    background: @bg_surface_dark;
+    border-right: 1px solid @border_subtle_dark;
 }
 
-list.miller-list {
+listview.miller-list-view {
     background: transparent;
     padding: 6px;
 }
 
-list.miller-list row {
+listview.miller-list-view > row {
     border-radius: 6px;
     padding: 5px 8px;
     margin: 1px 0;
+    transition: background-color 100ms ease;
 }
 
-list.miller-list row:hover {
-    background: rgba(0, 0, 0, 0.05);
+listview.miller-list-view > row:hover {
+    background: @bg_hover;
 }
 
-window.dark-theme list.miller-list row:hover {
-    background: rgba(255, 255, 255, 0.07);
+window.dark-theme listview.miller-list-view > row:hover {
+    background: @bg_hover_dark;
 }
 
-list.miller-list row:selected {
-    background: #007aff;
+listview.miller-list-view > row:selected {
+    background: @mac_accent;
     color: #ffffff;
 }
 
-list.miller-list row:selected label,
-list.miller-list row:selected image {
+window.dark-theme listview.miller-list-view > row:selected {
+    background: @mac_accent_dark;
+}
+
+listview.miller-list-view > row:selected label,
+listview.miller-list-view > row:selected image {
     color: #ffffff;
 }
 
@@ -216,69 +262,64 @@ list.miller-list row:selected image {
     opacity: 0.55;
 }
 
-list.miller-list row:selected .miller-row-chevron {
-    opacity: 0.95;
+.hidden-entry {
+    opacity: 0.58;
 }
 
-/* ---------- Vue Liste ---------- */
-list.finder-list-view {
-    background: #ffffff;
-    padding: 4px 8px;
+/* ---------- Vue Liste (Gtk.ColumnView) ---------- */
+columnview.finder-column-view {
+    background: @bg_surface;
 }
 
-window.dark-theme list.finder-list-view {
-    background: #1c1c1e;
+window.dark-theme columnview.finder-column-view {
+    background: @bg_surface_dark;
 }
 
-.list-header-bar {
-    background: #f5f5f7;
-    border-bottom: 1px solid rgba(0, 0, 0, 0.08);
-    padding: 6px 14px;
-    font-size: 11.5px;
-    font-weight: 600;
-    color: #6e6e73;
+columnview.finder-column-view > listview > row {
+    padding: 4px 6px;
+    transition: background-color 100ms ease;
 }
 
-window.dark-theme .list-header-bar {
-    background: #252528;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    color: #98989d;
+columnview.finder-column-view > listview > row:hover {
+    background: @bg_hover;
 }
 
-list.finder-list-view row {
-    border-radius: 6px;
-    padding: 6px 10px;
-    margin: 1px 0;
+window.dark-theme columnview.finder-column-view > listview > row:hover {
+    background: @bg_hover_dark;
 }
 
-list.finder-list-view row:selected {
-    background: #007aff;
+columnview.finder-column-view > listview > row:selected {
+    background: @mac_accent;
     color: #ffffff;
 }
 
-list.finder-list-view row:selected label {
+window.dark-theme columnview.finder-column-view > listview > row:selected {
+    background: @mac_accent_dark;
+}
+
+columnview.finder-column-view > listview > row:selected label {
     color: #ffffff;
 }
 
 .meta-dim {
-    color: #6e6e73;
+    color: @fg_secondary;
     font-size: 12px;
 }
 
 window.dark-theme .meta-dim {
-    color: #98989d;
+    color: @fg_secondary_dark;
 }
 
-/* ---------- Panneau de métadonnées (colonne aperçu Finder) ---------- */
+/* ---------- Panneau de métadonnées ---------- */
 .preview-column {
-    background: #fafafa;
+    background: @bg_preview;
     border-right: none;
     padding: 20px 18px;
     min-width: 260px;
 }
 
 window.dark-theme .preview-column {
-    background: #222225;
+    background: @bg_preview_dark;
 }
 
 .preview-filename {
@@ -289,73 +330,87 @@ window.dark-theme .preview-column {
 .preview-key {
     font-size: 11.5px;
     font-weight: 600;
-    color: #6e6e73;
+    color: @fg_secondary;
 }
 
 window.dark-theme .preview-key {
-    color: #98989d;
+    color: @fg_secondary_dark;
 }
 
 .preview-val {
     font-size: 12px;
 }
 
-/* ---------- Barre d'état ---------- */
+/* ---------- Barre de progression & barre d'état ---------- */
+.progress-bar-strip {
+    background: @bg_header;
+    border-top: 1px solid @border_subtle;
+    padding: 6px 14px;
+    font-size: 12px;
+}
+
+window.dark-theme .progress-bar-strip {
+    background: @bg_header_dark;
+    border-top: 1px solid @border_subtle_dark;
+}
+
 .status-bar {
-    background: #f2f2f4;
-    border-top: 1px solid rgba(0, 0, 0, 0.08);
+    background: @bg_status;
+    border-top: 1px solid @border_subtle;
     padding: 4px 14px;
     font-size: 11.5px;
-    color: #6e6e73;
+    color: @fg_secondary;
 }
 
 window.dark-theme .status-bar {
-    background: #262629;
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
-    color: #98989d;
+    background: @bg_status_dark;
+    border-top: 1px solid @border_subtle_dark;
+    color: @fg_secondary_dark;
 }
 
-/* ---------- Champ de recherche ---------- */
+/* ---------- Champs de saisie ---------- */
 entry.mac-search {
     border-radius: 8px;
     min-height: 28px;
     padding: 0 8px;
-    background: rgba(0, 0, 0, 0.055);
-    border: 1px solid rgba(0, 0, 0, 0.08);
+    background: @bg_control;
+    border: 1px solid @border_subtle;
+    color: inherit;
+    transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 
 window.dark-theme entry.mac-search {
-    background: rgba(255, 255, 255, 0.09);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    color: #f5f5f7;
+    background: @bg_control_dark;
+    border: 1px solid @border_subtle_dark;
+    color: @fg_primary_dark;
 }
 
 entry.mac-search:focus-within {
-    border-color: #007aff;
+    border-color: @mac_accent;
     box-shadow: 0 0 0 2px rgba(0, 122, 255, 0.22);
 }
 
-/* ---------- Fenêtre Quick Look ---------- */
+/* ---------- Quick Look ---------- */
 window.quicklook-window {
     background: #f8f8fa;
-    color: #1d1d1f;
+    color: @fg_primary;
     border-radius: 14px;
 }
 
 window.quicklook-window.dark-theme {
-    background: #222225;
-    color: #f5f5f7;
+    background: @bg_preview_dark;
+    color: @fg_primary_dark;
 }
 
 .quicklook-header {
-    background: rgba(0, 0, 0, 0.04);
-    border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+    background: @bg_control;
+    border-bottom: 1px solid @border_subtle;
     padding: 10px 14px;
 }
 
 window.dark-theme .quicklook-header {
-    background: rgba(255, 255, 255, 0.05);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    background: @bg_control_dark;
+    border-bottom: 1px solid @border_subtle_dark;
 }
 
 .quicklook-title {
@@ -370,18 +425,18 @@ window.dark-theme .quicklook-header {
 }
 
 .quicklook-card {
-    background: #ffffff;
+    background: @bg_surface;
     border-radius: 10px;
-    border: 1px solid rgba(0, 0, 0, 0.06);
+    border: 1px solid @border_subtle;
     padding: 18px;
 }
 
 window.dark-theme .quicklook-card {
     background: #2a2a2e;
-    border-color: rgba(255, 255, 255, 0.08);
+    border-color: @border_subtle_dark;
 }
 
-/* ---------- Fenêtre Spotlight ---------- */
+/* ---------- Spotlight ---------- */
 window.spotlight-window {
     background: transparent;
 }
@@ -408,44 +463,66 @@ entry.spotlight-entry {
     background: transparent;
     border: none;
     box-shadow: none;
-    color: #1d1d1f;
+    color: @fg_primary;
 }
 
 window.dark-theme entry.spotlight-entry {
-    color: #f5f5f7;
+    color: @fg_primary_dark;
 }
 
 .spotlight-separator {
-    background: rgba(0, 0, 0, 0.09);
+    background: @border_subtle;
     min-height: 1px;
     margin: 6px 2px;
 }
 
 window.dark-theme .spotlight-separator {
-    background: rgba(255, 255, 255, 0.11);
+    background: @border_subtle_dark;
 }
 
 list.spotlight-results {
     background: transparent;
 }
 
+list.spotlight-results row.spotlight-section-row {
+    padding: 6px 12px 2px 12px;
+    margin: 0;
+    background: transparent;
+}
+
+.spotlight-section-title {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    color: @fg_secondary;
+}
+
+window.dark-theme .spotlight-section-title {
+    color: @fg_secondary_dark;
+}
+
 list.spotlight-results row {
     border-radius: 10px;
     padding: 8px 12px;
     margin: 2px 0;
+    transition: background-color 100ms ease;
 }
 
 list.spotlight-results row:hover {
-    background: rgba(0, 0, 0, 0.05);
+    background: @bg_hover;
 }
 
 window.dark-theme list.spotlight-results row:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: @bg_hover_dark;
 }
 
 list.spotlight-results row:selected {
-    background: #007aff;
+    background: @mac_accent;
     color: #ffffff;
+}
+
+window.dark-theme list.spotlight-results row:selected {
+    background: @mac_accent_dark;
 }
 
 list.spotlight-results row:selected label {
@@ -459,11 +536,11 @@ list.spotlight-results row:selected label {
 
 .spotlight-result-sub {
     font-size: 11.5px;
-    color: #6e6e73;
+    color: @fg_secondary;
 }
 
 window.dark-theme .spotlight-result-sub {
-    color: #98989d;
+    color: @fg_secondary_dark;
 }
 
 list.spotlight-results row:selected .spotlight-result-sub {
@@ -489,7 +566,7 @@ list.spotlight-results row:selected .spotlight-badge {
     color: #ffffff;
 }
 
-/* ---------- Boutons génériques & menus contextuels ---------- */
+/* ---------- Menus contextuels & états ---------- */
 .context-menu-box button {
     border-radius: 6px;
     padding: 5px 12px;
@@ -497,25 +574,53 @@ list.spotlight-results row:selected .spotlight-badge {
     background: transparent;
     border: none;
     color: inherit;
+    transition: background-color 90ms ease;
 }
 
 .context-menu-box button:hover {
-    background: #007aff;
+    background: @mac_accent;
     color: #ffffff;
 }
 
 .context-menu-box button.destructive:hover {
-    background: #ff3b30;
+    background: @mac_danger;
     color: #ffffff;
 }
 
 .empty-state-label {
-    color: #8e8e93;
+    color: @fg_secondary;
     font-size: 13px;
 }
 
+window.dark-theme .empty-state-label {
+    color: @fg_secondary_dark;
+}
+
 .permission-error-label {
-    color: #ff3b30;
+    color: @mac_danger;
     font-size: 12.5px;
     font-weight: 500;
+}
+
+/* ---------- Bouton Git dans la barre d'état ---------- */
+button.git-branch-btn {
+    border-radius: 6px;
+    padding: 1px 8px;
+    min-height: 22px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: rgba(0, 122, 255, 0.12);
+    color: @mac_accent;
+    border: 1px solid rgba(0, 122, 255, 0.22);
+    transition: background-color 110ms ease;
+}
+
+window.dark-theme button.git-branch-btn {
+    background: rgba(10, 132, 255, 0.22);
+    color: #64d2ff;
+    border-color: rgba(10, 132, 255, 0.35);
+}
+
+button.git-branch-btn:hover {
+    background: rgba(0, 122, 255, 0.22);
 }

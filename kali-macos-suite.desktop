@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kali macOS Suite
+Name[fr]=Kali macOS Suite (Finder & Spotlight)
+Comment=Gestionnaire de fichiers Miller Columns, Quick Look et lanceur Spotlight
+Exec=python3 /home/okcid/Documents/kali-deb/kali-macos-suite/main.py
+Icon=system-file-manager
+Terminal=false
+Categories=System;Utility;FileManager;
+Keywords=finder;spotlight;quicklook;fichiers;lanceur;
+StartupNotify=true

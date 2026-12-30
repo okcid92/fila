@@ -4,6 +4,11 @@ file_ops.py — Opérations fichiers sécurisées et asynchrones pour Kali macOS
 Gère le presse-papiers interne (copier/couper/coller), le renommage, la création
 de dossiers, la mise à la corbeille (via send2trash avec fallback Gio.File.trash),
 ainsi que l'ouverture de fichiers et de terminaux.
+
+Garanties de sécurité :
+- Aucun écrasement silencieux (y compris pour les liens symboliques cassés via os.path.lexists).
+- Interdiction de copier ou déplacer un dossier vers lui-même ou un descendant.
+- Pré-validation des lots avant déplacement (cut) et rapport clair des échecs partiels.
 """
 
 from __future__ import annotations
@@ -36,6 +41,8 @@ except ImportError:
 SuccessCallback = Callable[[Optional[str]], None]
 ErrorCallback = Callable[[str], None]
 
+MULTI_SUFFIXES = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz")
+
 
 @dataclass
 class FileClipboard:
@@ -52,6 +59,12 @@ class FileClipboard:
         self.mode = "cut"
         self.paths = [str(p) for p in paths]
 
+    def remove_paths(self, paths: list[str]) -> None:
+        removed = {os.path.abspath(p) for p in paths}
+        self.paths = [p for p in self.paths if os.path.abspath(p) not in removed]
+        if not self.paths:
+            self.mode = None
+
     def clear(self) -> None:
         self.mode = None
         self.paths.clear()
@@ -62,6 +75,209 @@ class FileClipboard:
 
 # Instance globale partagée entre les fenêtres
 clipboard = FileClipboard()
+
+
+@dataclass
+class BatchResult:
+    """Résultat détaillé d'une opération portant sur un ou plusieurs éléments."""
+
+    succeeded: list[str] = field(default_factory=list)
+    failed: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def last_path(self) -> Optional[str]:
+        return self.succeeded[-1] if self.succeeded else None
+
+    @property
+    def error_summary(self) -> str:
+        if not self.failed:
+            return ""
+        if len(self.failed) == 1:
+            src, msg = self.failed[0]
+            return f"{Path(src).name} : {msg}"
+        details = "; ".join(f"{Path(src).name} ({msg})" for src, msg in self.failed[:3])
+        if len(self.failed) > 3:
+            details += f" (+{len(self.failed) - 3} autre(s))"
+        return f"{len(self.succeeded)} réussi(s), {len(self.failed)} échec(s) — {details}"
+
+
+def split_filename_stem_suffix(name: str) -> tuple[str, str]:
+    """Sépare proprement le nom de base et l'extension (gère .bashrc et .tar.gz)."""
+    lower = name.lower()
+    for multi in MULTI_SUFFIXES:
+        if lower.endswith(multi) and len(name) > len(multi):
+            return name[: -len(multi)], name[-len(multi) :]
+
+    # Fichier caché sans extension (ex. .bashrc)
+    if name.startswith(".") and name.count(".") == 1:
+        return name, ""
+
+    p = Path(name)
+    return p.stem, p.suffix
+
+
+def path_lexists(path: UnionPath) -> bool:
+    """True si le chemin existe OU est un lien symbolique (même cassé)."""
+    return os.path.lexists(str(path))
+
+
+UnionPath = str | os.PathLike[str]
+
+
+def is_same_or_descendant(src: UnionPath, dst_dir: UnionPath) -> bool:
+    """Retourne True si dst_dir est src lui-même ou un de ses sous-dossiers."""
+    src_abs = os.path.normpath(os.path.realpath(str(src)))
+    dst_abs = os.path.normpath(os.path.realpath(str(dst_dir)))
+    if src_abs == dst_abs:
+        return True
+    try:
+        return os.path.commonpath([src_abs, dst_abs]) == src_abs
+    except ValueError:
+        return False
+
+
+def _validate_target_name(name: str) -> str:
+    clean_name = name.strip()
+    if not clean_name or "/" in clean_name or "\x00" in clean_name or clean_name in (".", ".."):
+        raise ValueError("Nom invalide.")
+    return clean_name
+
+
+def _unique_destination(dest_dir: Path, name: str) -> Path:
+    """Génère un nom unique sans jamais écraser un fichier ni un lien symbolique cassé."""
+    candidate = dest_dir / name
+    if not path_lexists(candidate):
+        return candidate
+
+    stem, suffix = split_filename_stem_suffix(name)
+
+    first = dest_dir / f"{stem} (copie){suffix}"
+    if not path_lexists(first):
+        return first
+
+    idx = 2
+    while True:
+        alt = dest_dir / f"{stem} (copie {idx}){suffix}"
+        if not path_lexists(alt):
+            return alt
+        idx += 1
+
+
+def _copy_entry(src: Path, dst: Path) -> None:
+    """Copie un fichier, un lien symbolique (même cassé) ou un dossier sans suivre les liens."""
+    if src.is_symlink():
+        link_target = os.readlink(src)
+        os.symlink(link_target, dst)
+    elif src.is_dir():
+        shutil.copytree(src, dst, symlinks=True)
+    else:
+        shutil.copy2(src, dst, follow_symlinks=False)
+
+
+def create_folder_sync(parent_dir: str, folder_name: str) -> str:
+    """Crée un nouveau dossier dans parent_dir (version synchrone testable)."""
+    clean_name = _validate_target_name(folder_name)
+    target = Path(parent_dir) / clean_name
+    if path_lexists(target):
+        raise FileExistsError(str(target))
+    target.mkdir(parents=False, exist_ok=False)
+    return str(target)
+
+
+def rename_item_sync(src_path: str, new_name: str) -> str:
+    """Renomme un fichier ou dossier sans écraser (détecte les liens symboliques cassés)."""
+    clean_name = _validate_target_name(new_name)
+    src = Path(src_path)
+    if not path_lexists(src):
+        raise FileNotFoundError(str(src))
+    dst = src.parent / clean_name
+    if str(dst) == str(src):
+        return str(dst)
+    if path_lexists(dst):
+        raise FileExistsError(str(dst))
+    src.rename(dst)
+    return str(dst)
+
+
+def copy_item_sync(src_path: str, dest_dir: str) -> str:
+    """Copie un élément vers dest_dir avec garde anti-récursion et nom unique."""
+    src = Path(src_path)
+    dst_dir = Path(dest_dir)
+    if not path_lexists(src):
+        raise FileNotFoundError(str(src))
+    if not dst_dir.is_dir():
+        raise NotADirectoryError(str(dst_dir))
+    if src.is_dir() and not src.is_symlink() and is_same_or_descendant(src, dst_dir):
+        raise ValueError("Impossible de copier un dossier dans lui-même ou l'un de ses sous-dossiers.")
+    dst = _unique_destination(dst_dir, src.name)
+    _copy_entry(src, dst)
+    return str(dst)
+
+
+def move_item_sync(src_path: str, dest_dir: str) -> str:
+    """Déplace un élément vers dest_dir avec garde anti-récursion et anti-écrasement."""
+    src = Path(src_path)
+    dst_dir = Path(dest_dir)
+    if not path_lexists(src):
+        raise FileNotFoundError(str(src))
+    if not dst_dir.is_dir():
+        raise NotADirectoryError(str(dst_dir))
+    if src.is_dir() and not src.is_symlink() and is_same_or_descendant(src, dst_dir):
+        raise ValueError("Impossible de déplacer un dossier dans lui-même ou l'un de ses sous-dossiers.")
+    dst = dst_dir / src.name
+    if os.path.normpath(os.path.abspath(str(src))) == os.path.normpath(os.path.abspath(str(dst))):
+        return str(dst)
+    if path_lexists(dst):
+        raise FileExistsError(str(dst))
+    shutil.move(str(src), str(dst))
+    return str(dst)
+
+
+def paste_batch_sync(mode: str, sources: list[str], dest_dir: str) -> BatchResult:
+    """Exécute un lot de copies ou déplacements avec pré-validation stricte.
+
+    En mode `cut`, tous les éléments sont vérifiés avant le premier déplacement
+    afin d'éviter un état partiel sur une collision ou un dossier descendant.
+    """
+    result = BatchResult()
+    dst_dir = Path(dest_dir)
+    if not dst_dir.is_dir():
+        for src_str in sources:
+            result.failed.append((src_str, f"Dossier de destination introuvable : {dest_dir}"))
+        return result
+
+    if mode == "cut":
+        # Pré-validation complète avant toute mutation disque
+        for src_str in sources:
+            src = Path(src_str)
+            if not path_lexists(src):
+                result.failed.append((src_str, "Élément introuvable"))
+                continue
+            if src.is_dir() and not src.is_symlink() and is_same_or_descendant(src, dst_dir):
+                result.failed.append((src_str, "Impossible de déplacer un dossier dans lui-même ou un sous-dossier"))
+                continue
+            dst = dst_dir / src.name
+            if os.path.normpath(os.path.abspath(str(src))) != os.path.normpath(os.path.abspath(str(dst))):
+                if path_lexists(dst):
+                    result.failed.append((src_str, f"« {src.name} » existe déjà à destination"))
+        if result.failed:
+            return result
+
+    for src_str in sources:
+        try:
+            if mode == "copy":
+                dst = copy_item_sync(src_str, dest_dir)
+            elif mode == "cut":
+                dst = move_item_sync(src_str, dest_dir)
+            else:
+                raise ValueError(f"Mode inconnu : {mode}")
+            result.succeeded.append(dst)
+        except PermissionError as exc:
+            result.failed.append((src_str, f"Permission refusée ({exc.filename or exc})"))
+        except Exception as exc:
+            result.failed.append((src_str, str(exc)))
+
+    return result
 
 
 def _dispatch(
@@ -96,29 +312,6 @@ def _dispatch(
     threading.Thread(target=worker, daemon=True).start()
 
 
-def _unique_destination(dest_dir: Path, name: str) -> Path:
-    """Génère un nom unique si un fichier/dossier existe déjà à destination."""
-    candidate = dest_dir / name
-    if not candidate.exists():
-        return candidate
-
-    p = Path(name)
-    # Conserver le suffixe pour les fichiers (ex. archive.tar.gz géré simplement)
-    stem = p.stem if p.suffix else name
-    suffix = p.suffix
-
-    first = dest_dir / f"{stem} (copie){suffix}"
-    if not first.exists():
-        return first
-
-    idx = 2
-    while True:
-        alt = dest_dir / f"{stem} (copie {idx}){suffix}"
-        if not alt.exists():
-            return alt
-        idx += 1
-
-
 def create_folder_async(
     parent_dir: str,
     folder_name: str,
@@ -126,16 +319,7 @@ def create_folder_async(
     on_error: Optional[ErrorCallback] = None,
 ) -> None:
     """Crée un nouveau dossier dans parent_dir de manière asynchrone."""
-
-    def task() -> str:
-        clean_name = folder_name.strip()
-        if not clean_name or "/" in clean_name or clean_name in (".", ".."):
-            raise ValueError("Nom de dossier invalide.")
-        target = Path(parent_dir) / clean_name
-        target.mkdir(parents=False, exist_ok=False)
-        return str(target)
-
-    _dispatch(task, on_success, on_error)
+    _dispatch(lambda: create_folder_sync(parent_dir, folder_name), on_success, on_error)
 
 
 def rename_item_async(
@@ -145,21 +329,7 @@ def rename_item_async(
     on_error: Optional[ErrorCallback] = None,
 ) -> None:
     """Renomme un fichier ou dossier sans écraser un élément existant."""
-
-    def task() -> str:
-        clean_name = new_name.strip()
-        if not clean_name or "/" in clean_name or clean_name in (".", ".."):
-            raise ValueError("Nom invalide.")
-        src = Path(src_path)
-        dst = src.parent / clean_name
-        if dst == src:
-            return str(dst)
-        if dst.exists():
-            raise FileExistsError(str(dst))
-        src.rename(dst)
-        return str(dst)
-
-    _dispatch(task, on_success, on_error)
+    _dispatch(lambda: rename_item_sync(src_path, new_name), on_success, on_error)
 
 
 def copy_item_async(
@@ -169,18 +339,7 @@ def copy_item_async(
     on_error: Optional[ErrorCallback] = None,
 ) -> None:
     """Copie un fichier ou un dossier vers dest_dir avec nom unique si besoin."""
-
-    def task() -> str:
-        src = Path(src_path)
-        dst_dir = Path(dest_dir)
-        dst = _unique_destination(dst_dir, src.name)
-        if src.is_dir() and not src.is_symlink():
-            shutil.copytree(src, dst, symlinks=True)
-        else:
-            shutil.copy2(src, dst, follow_symlinks=False)
-        return str(dst)
-
-    _dispatch(task, on_success, on_error)
+    _dispatch(lambda: copy_item_sync(src_path, dest_dir), on_success, on_error)
 
 
 def move_item_async(
@@ -190,19 +349,7 @@ def move_item_async(
     on_error: Optional[ErrorCallback] = None,
 ) -> None:
     """Déplace un fichier ou dossier vers dest_dir."""
-
-    def task() -> str:
-        src = Path(src_path)
-        dst_dir = Path(dest_dir)
-        dst = dst_dir / src.name
-        if src.resolve() == dst.resolve():
-            return str(dst)
-        if dst.exists():
-            raise FileExistsError(str(dst))
-        shutil.move(str(src), str(dst))
-        return str(dst)
-
-    _dispatch(task, on_success, on_error)
+    _dispatch(lambda: move_item_sync(src_path, dest_dir), on_success, on_error)
 
 
 def paste_clipboard_async(
@@ -216,37 +363,25 @@ def paste_clipboard_async(
             on_error("Le presse-papiers est vide.")
         return
 
-    mode = clipboard.mode
+    mode = clipboard.mode or "copy"
     sources = list(clipboard.paths)
 
-    def task() -> str:
-        dst_dir = Path(dest_dir)
-        last_path = dest_dir
-        for src_str in sources:
-            src = Path(src_str)
-            if not src.exists() and not src.is_symlink():
-                raise FileNotFoundError(src_str)
-            if mode == "copy":
-                dst = _unique_destination(dst_dir, src.name)
-                if src.is_dir() and not src.is_symlink():
-                    shutil.copytree(src, dst, symlinks=True)
-                else:
-                    shutil.copy2(src, dst, follow_symlinks=False)
-                last_path = str(dst)
-            elif mode == "cut":
-                dst = dst_dir / src.name
-                if src.resolve() == dst.resolve():
-                    last_path = str(dst)
-                    continue
-                if dst.exists():
-                    raise FileExistsError(str(dst))
-                shutil.move(str(src), str(dst))
-                last_path = str(dst)
-        if mode == "cut":
-            GLib.idle_add(clipboard.clear)
-        return last_path
+    def worker() -> None:
+        batch = paste_batch_sync(mode, sources, dest_dir)
+        if mode == "cut" and batch.succeeded:
+            moved_sources = [s for s in sources if os.path.join(dest_dir, Path(s).name) in batch.succeeded]
+            if moved_sources:
+                GLib.idle_add(clipboard.remove_paths, moved_sources)
+        if batch.failed:
+            if on_error:
+                GLib.idle_add(on_error, batch.error_summary)
+            if batch.succeeded and on_success:
+                GLib.idle_add(on_success, batch.last_path)
+        else:
+            if on_success:
+                GLib.idle_add(on_success, batch.last_path)
 
-    _dispatch(task, on_success, on_error)
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def trash_item_async(
@@ -261,7 +396,6 @@ def trash_item_async(
         if HAS_SEND2TRASH and _send2trash is not None:
             _send2trash(path)
         else:
-            # Fallback natif GTK/GLib si python3-send2trash n'est pas installé
             gfile = Gio.File.new_for_path(path)
             gfile.trash(None)
         return path
@@ -332,6 +466,8 @@ def get_file_gicon(path: str) -> Gio.Icon:
 
 def open_with_default_app(path: str) -> tuple[bool, str]:
     """Ouvre un fichier avec l'application par défaut du système."""
+    if not path_lexists(path):
+        return False, f"Élément introuvable : {path}"
     try:
         uri = Gio.File.new_for_path(path).get_uri()
         Gio.AppInfo.launch_default_for_uri(uri, None)
@@ -367,9 +503,7 @@ def open_terminal_in(directory: str) -> tuple[bool, str]:
     target_dir = directory if os.path.isdir(directory) else os.path.dirname(directory) or "/"
     term_name = os.path.basename(term)
     try:
-        if "xfce4-terminal" in term_name:
-            cmd = [term, f"--working-directory={target_dir}"]
-        elif "gnome-terminal" in term_name:
+        if "xfce4-terminal" in term_name or "gnome-terminal" in term_name:
             cmd = [term, f"--working-directory={target_dir}"]
         elif "konsole" in term_name:
             cmd = [term, "--workdir", target_dir]
@@ -398,10 +532,6 @@ def run_command_in_terminal(command: str) -> tuple[bool, str]:
             cmd = [term, "-e", f"sh -c {GLib.shell_quote(shell_script)}"]
         elif "gnome-terminal" in term_name:
             cmd = [term, "--", "sh", "-c", shell_script]
-        elif "konsole" in term_name or "alacritty" in term_name:
-            cmd = [term, "-e", "sh", "-c", shell_script]
-        elif "xterm" in term_name:
-            cmd = [term, "-e", "sh", "-c", shell_script]
         else:
             cmd = [term, "-e", "sh", "-c", shell_script]
         subprocess.Popen(cmd, cwd=str(Path.home()), start_new_session=True)

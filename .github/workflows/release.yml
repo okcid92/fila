@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Vérifier la syntaxe Python
+        run: python3 -m compileall -q -x '\.git' .
+
+      - name: Construire le paquet .deb
+        run: |
+          bash packaging/build-deb.sh "1.0.${{ github.run_number }}"
+          find . -name __pycache__ -prune -exec rm -rf {} +
+
+      - name: Tester l'installation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ./dist/*.deb
+          kali-macos-suite --help
+
+      - name: Publier la release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          gh release create "$TAG" dist/*.deb \
+            --target "$GITHUB_SHA" \
+            --title "Kali macOS Suite $TAG" \
+            --generate-notes

@@ -1,20 +1,22 @@
 """
-finder_window.py — Gestionnaire de fichiers GTK4 inspiré du Finder de macOS.
+finder_window.py — Fenêtre principale Finder (GTK4, architecture modulaire).
 
-Fonctionnalités MVP :
-- Barre latérale d'accès rapide (Accueil, Bureau, Documents, Téléchargements, Images, /)
-- HeaderBar avec Précédent/Suivant, fil d'Ariane cliquable, sélecteur Colonnes/Liste,
-  recherche locale en temps réel et bascule de thème clair/sombre.
-- Vue en colonnes (Miller Columns) en cascade avec panneau de métadonnées fichier.
-- Vue liste épurée.
-- Quick Look (touche Espace), double-clic/Entrée pour ouvrir, menu contextuel complet.
+Fonctionnalités :
+- Vues virtualisées Gtk.ListView (Colonnes Miller) et Gtk.ColumnView (Liste triable,
+  sélection multiple, glisser-déposer).
+- Énumération Gio asynchrone/annulable + surveillance live Gio.FileMonitor.
+- Actions Gio.SimpleAction & raccourcis clavier complets :
+  Ctrl+H (cachés), Ctrl+L (chemin éditable), Ctrl+Z (annuler), Ctrl+C/X/V,
+  Ctrl+Shift+N (nouveau dossier), F2 (renommer), Suppr (corbeille), Espace (Quick Look),
+  flèches gauche/droite (navigation colonnes), Retour arrière (dossier parent).
+- Favoris modifiables persistés (~/.config/kali-macos-suite/favorites.json).
+- Barre de progression / annulation des lots, « Ouvrir avec… », résolution de conflits.
 """
 
 from __future__ import annotations
 
 import os
 import threading
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -24,105 +26,30 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
+from file_model import (
+    DirectoryMonitor,
+    FavoritesStore,
+    FileItem,
+    UndoEntry,
+    UndoStack,
+    enumerate_directory_async,
+)
 from file_ops import (
     clipboard,
     create_folder_async,
-    format_mtime,
-    format_permissions,
-    format_size,
-    get_file_gicon,
-    get_mime_type,
     open_terminal_in,
     open_with_default_app,
-    paste_clipboard_async,
+    paste_batch_sync,
+    path_lexists,
     rename_item_async,
     trash_item_async,
 )
+from finder_views import FileListView, MetadataPreviewPanel, MillerColumn
+from gdrive_rclone import list_drive_remotes_async, lsjson_remote_async, setup_instructions
+from gio_location import is_remote_location, normalize_location, parent_location, split_breadcrumbs
+from git_integration import GitStatus, get_git_status_async, switch_branch_async
+from network_gvfs import mount_network_uri_async, normalize_network_uri
 from quicklook import QuickLookWindow
-
-
-@dataclass
-class DirEntryInfo:
-    """Métadonnées légères d'une entrée de dossier pour l'affichage rapide."""
-
-    name: str
-    path: str
-    is_dir: bool
-    is_symlink: bool
-    size: int
-    mtime: float
-    mode: int
-    error: Optional[str] = None
-
-
-def _get_sidebar_places() -> list[tuple[str, str, str]]:
-    """Retourne la liste (libellé, icône, chemin) des raccourcis de la barre latérale."""
-    home = str(Path.home())
-
-    def xdg_or_fallback(user_dir_enum: GLib.UserDirectory, fallback_name: str) -> str:
-        resolved = GLib.get_user_special_dir(user_dir_enum)
-        if resolved and os.path.isdir(resolved):
-            return resolved
-        candidate = os.path.join(home, fallback_name)
-        return candidate if os.path.isdir(candidate) else home
-
-    return [
-        ("Accueil", "user-home-symbolic", home),
-        ("Bureau", "user-desktop-symbolic", xdg_or_fallback(GLib.UserDirectory.DIRECTORY_DESKTOP, "Desktop")),
-        ("Documents", "folder-documents-symbolic", xdg_or_fallback(GLib.UserDirectory.DIRECTORY_DOCUMENTS, "Documents")),
-        ("Téléchargements", "folder-download-symbolic", xdg_or_fallback(GLib.UserDirectory.DIRECTORY_DOWNLOAD, "Downloads")),
-        ("Images", "folder-pictures-symbolic", xdg_or_fallback(GLib.UserDirectory.DIRECTORY_PICTURES, "Pictures")),
-        ("Système /", "drive-harddisk-symbolic", "/"),
-    ]
-
-
-def _scan_directory(path: str) -> tuple[list[DirEntryInfo], Optional[str]]:
-    """Lit le contenu d'un dossier en triant dossiers puis fichiers (gère PermissionError)."""
-    entries: list[DirEntryInfo] = []
-    try:
-        with os.scandir(path) as it:
-            for de in it:
-                name = de.name
-                # Masquer les fichiers cachés par défaut sauf recherche
-                if name.startswith("."):
-                    continue
-                try:
-                    is_sym = de.is_symlink()
-                    is_dir = de.is_dir(follow_symlinks=True)
-                    st = de.stat(follow_symlinks=True)
-                    entries.append(
-                        DirEntryInfo(
-                            name=name,
-                            path=de.path,
-                            is_dir=is_dir,
-                            is_symlink=is_sym,
-                            size=st.st_size,
-                            mtime=st.st_mtime,
-                            mode=st.st_mode,
-                        )
-                    )
-                except (PermissionError, OSError):
-                    entries.append(
-                        DirEntryInfo(
-                            name=name,
-                            path=de.path,
-                            is_dir=False,
-                            is_symlink=False,
-                            size=0,
-                            mtime=0.0,
-                            mode=0,
-                            error="Inaccessible",
-                        )
-                    )
-    except PermissionError:
-        return [], "Permission refusée pour ouvrir ce dossier."
-    except FileNotFoundError:
-        return [], "Dossier introuvable."
-    except OSError as exc:
-        return [], f"Erreur de lecture : {exc.strerror or exc}"
-
-    entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
-    return entries, None
 
 
 class FinderWindow(Gtk.ApplicationWindow):
@@ -133,13 +60,14 @@ class FinderWindow(Gtk.ApplicationWindow):
         app: Gtk.Application,
         initial_path: Optional[str] = None,
         on_toggle_spotlight: Optional[Callable[[], None]] = None,
+        on_theme_changed: Optional[Callable[[bool], None]] = None,
         dark_theme: bool = False,
     ) -> None:
         super().__init__(
             application=app,
             title="Finder — Kali macOS Suite",
-            default_width=1160,
-            default_height=700,
+            default_width=1180,
+            default_height=720,
         )
         self.add_css_class("mac-window")
         self._dark_theme = dark_theme
@@ -147,33 +75,74 @@ class FinderWindow(Gtk.ApplicationWindow):
             self.add_css_class("dark-theme")
 
         self._on_toggle_spotlight = on_toggle_spotlight
+        self._on_theme_changed = on_theme_changed
         self._quicklook: Optional[QuickLookWindow] = None
 
         self._current_dir: str = str(Path(initial_path or Path.home()).resolve())
+        self._selected_items: list[FileItem] = []
         self._selected_path: Optional[str] = None
+        self._pending_select_path: Optional[str] = None
         self._view_mode: str = "columns"  # "columns" | "list"
         self._search_query: str = ""
+        self._show_hidden: bool = False
+        self._editing_path: bool = False
 
-        # Historique de navigation Précédent / Suivant
+        # Historique de navigation
         self._history: list[str] = [self._current_dir]
         self._history_index: int = 0
 
-        # État des colonnes Miller : liste de (dir_path, column_widget, list_box)
-        self._miller_columns: list[tuple[str, Gtk.Widget, Gtk.ListBox]] = []
+        # État des colonnes Miller & annulation Gio
+        self._miller_columns: list[MillerColumn] = []
         self._preview_widget: Optional[Gtk.Widget] = None
-
-        # Protection contre les courses asynchrones
+        self._active_cancellables: list[Gio.Cancellable] = []
         self._dir_load_token = 0
+        self._monitor: Optional[DirectoryMonitor] = None
 
-        # Popover contextuel réutilisable
+        # Favoris persistés & pile d'annulation
+        self._favorites = FavoritesStore()
+        self._undo = UndoStack()
+
+        # Popover contextuel actif
         self._active_popover: Optional[Gtk.Popover] = None
+        # Annulation de copie en cours
+        self._batch_cancel: Optional[threading.Event] = None
 
+        self._register_actions()
         self._build_headerbar()
         self._build_body()
         self._bind_keyboard_shortcuts()
 
-        # Chargement initial
+        self.connect("destroy", self._on_destroy)
         self._navigate_to(self._current_dir, push_history=False)
+
+    # ------------------------------------------------------------------
+    # Actions Gio.SimpleAction
+    # ------------------------------------------------------------------
+
+    def _register_actions(self) -> None:
+        actions: list[tuple[str, Callable[[], None]]] = [
+            ("back", self._on_back_clicked),
+            ("forward", self._on_forward_clicked),
+            ("parent", self._go_parent),
+            ("refresh", lambda: self._refresh_current_view()),
+            ("toggle-hidden", self._toggle_hidden),
+            ("edit-path", self._show_path_entry),
+            ("focus-search", lambda: self._search_entry.grab_focus()),
+            ("new-folder", lambda: self._prompt_new_folder(self._current_dir)),
+            ("undo", self._perform_undo),
+            ("copy", self._copy_selection),
+            ("cut", self._cut_selection),
+            ("paste", lambda: self._paste_into(self._current_dir)),
+            ("trash", self._trash_selection),
+            ("rename", self._rename_selection),
+            ("quicklook", self._toggle_quicklook),
+            ("open-terminal", lambda: self._open_terminal(self._current_dir)),
+            ("toggle-theme", self._on_toggle_theme),
+        ]
+        for name, handler in actions:
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", lambda _a, _p, h=handler: h())
+            self.add_action(act)
 
     # ------------------------------------------------------------------
     # Construction de l'interface
@@ -188,29 +157,48 @@ class FinderWindow(Gtk.ApplicationWindow):
         # Navigation Précédent / Suivant
         nav_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         self._back_btn = Gtk.Button.new_from_icon_name("go-previous-symbolic")
-        self._back_btn.set_tooltip_text("Précédent")
-        self._back_btn.connect("clicked", self._on_back_clicked)
+        self._back_btn.set_tooltip_text("Précédent (Alt+←)")
+        self._back_btn.connect("clicked", lambda _b: self._on_back_clicked())
         nav_box.append(self._back_btn)
 
         self._fwd_btn = Gtk.Button.new_from_icon_name("go-next-symbolic")
-        self._fwd_btn.set_tooltip_text("Suivant")
-        self._fwd_btn.connect("clicked", self._on_forward_clicked)
+        self._fwd_btn.set_tooltip_text("Suivant (Alt+→)")
+        self._fwd_btn.connect("clicked", lambda _b: self._on_forward_clicked())
         nav_box.append(self._fwd_btn)
         header.pack_start(nav_box)
 
-        # Fil d'Ariane cliquable (centré en zone titre)
-        breadcrumb_scroll = Gtk.ScrolledWindow()
+        # Zone centrale : Fil d'Ariane cliquable OU barre de chemin éditable (Ctrl+L)
+        self._path_stack = Gtk.Stack(hexpand=True)
+        self._path_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self._path_stack.set_transition_duration(100)
+
+        bc_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4, hexpand=True)
+        breadcrumb_scroll = Gtk.ScrolledWindow(hexpand=True)
         breadcrumb_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
-        breadcrumb_scroll.set_hexpand(True)
-        breadcrumb_scroll.set_min_content_width(240)
+        breadcrumb_scroll.set_min_content_width(220)
         self._breadcrumb_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         self._breadcrumb_box.add_css_class("breadcrumb-bar")
         self._breadcrumb_box.set_valign(Gtk.Align.CENTER)
         breadcrumb_scroll.set_child(self._breadcrumb_box)
-        header.set_title_widget(breadcrumb_scroll)
+        bc_wrap.append(breadcrumb_scroll)
 
-        # Contrôles à droite : sélecteur de vue, recherche, thème, spotlight
-        right_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        edit_path_btn = Gtk.Button.new_from_icon_name("document-edit-symbolic")
+        edit_path_btn.set_tooltip_text("Saisir un chemin (Ctrl+L)")
+        edit_path_btn.connect("clicked", lambda _b: self._show_path_entry())
+        bc_wrap.append(edit_path_btn)
+        self._path_stack.add_named(bc_wrap, "breadcrumb")
+
+        self._path_entry = Gtk.Entry()
+        self._path_entry.add_css_class("mac-search")
+        self._path_entry.set_placeholder_text("/chemin/du/dossier")
+        self._path_entry.connect("activate", self._on_path_entry_activate)
+        self._path_stack.add_named(self._path_entry, "entry")
+
+        self._path_stack.set_visible_child_name("breadcrumb")
+        header.set_title_widget(self._path_stack)
+
+        # Contrôles à droite
+        right_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
 
         view_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         view_box.add_css_class("linked")
@@ -224,17 +212,22 @@ class FinderWindow(Gtk.ApplicationWindow):
 
         self._list_btn = Gtk.ToggleButton()
         self._list_btn.set_child(Gtk.Image.new_from_icon_name("view-list-symbolic"))
-        self._list_btn.set_tooltip_text("Vue en liste")
+        self._list_btn.set_tooltip_text("Vue en liste triable")
         self._list_btn.set_group(self._cols_btn)
         self._list_btn.connect("toggled", self._on_view_toggle, "list")
         view_box.append(self._list_btn)
-
         right_box.append(view_box)
+
+        self._hidden_btn = Gtk.ToggleButton()
+        self._hidden_btn.set_child(Gtk.Image.new_from_icon_name("view-reveal-symbolic"))
+        self._hidden_btn.set_tooltip_text("Afficher les fichiers cachés (Ctrl+H)")
+        self._hidden_btn.connect("toggled", self._on_hidden_toggled)
+        right_box.append(self._hidden_btn)
 
         self._search_entry = Gtk.SearchEntry()
         self._search_entry.add_css_class("mac-search")
-        self._search_entry.set_placeholder_text("Filtrer ce dossier…")
-        self._search_entry.set_width_chars(18)
+        self._search_entry.set_placeholder_text("Filtrer…")
+        self._search_entry.set_width_chars(15)
         self._search_entry.connect("search-changed", self._on_search_changed)
         right_box.append(self._search_entry)
 
@@ -245,7 +238,7 @@ class FinderWindow(Gtk.ApplicationWindow):
 
         if self._on_toggle_spotlight is not None:
             spot_btn = Gtk.Button.new_from_icon_name("system-search-symbolic")
-            spot_btn.set_tooltip_text("Ouvrir Spotlight (Ctrl+Espace)")
+            spot_btn.set_tooltip_text("Spotlight (Ctrl+Espace)")
             spot_btn.connect("clicked", lambda _b: self._on_toggle_spotlight())
             right_box.append(spot_btn)
 
@@ -253,7 +246,7 @@ class FinderWindow(Gtk.ApplicationWindow):
             "weather-clear-symbolic" if self._dark_theme else "weather-clear-night-symbolic"
         )
         self._theme_btn.set_tooltip_text("Basculer thème clair / sombre")
-        self._theme_btn.connect("clicked", self._on_toggle_theme)
+        self._theme_btn.connect("clicked", lambda _b: self._on_toggle_theme())
         right_box.append(self._theme_btn)
 
         header.pack_end(right_box)
@@ -263,41 +256,60 @@ class FinderWindow(Gtk.ApplicationWindow):
         self.set_child(outer)
 
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, vexpand=True, hexpand=True)
-        paned.set_position(210)
+        paned.set_position(215)
         paned.set_shrink_start_child(False)
         paned.set_shrink_end_child(False)
         outer.append(paned)
 
-        # ---- Barre latérale ----
+        # ---- Barre latérale (Favoris persistés & modifiables) ----
         sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         sidebar.add_css_class("mac-sidebar")
-        sidebar.set_size_request(190, -1)
+        sidebar.set_size_request(195, -1)
 
-        fav_lbl = Gtk.Label(label="Favoris", xalign=0)
+        fav_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        fav_lbl = Gtk.Label(label="Favoris", xalign=0, hexpand=True)
         fav_lbl.add_css_class("sidebar-section-title")
-        sidebar.append(fav_lbl)
+        fav_header.append(fav_lbl)
+
+        add_fav_btn = Gtk.Button.new_from_icon_name("list-add-symbolic")
+        add_fav_btn.add_css_class("flat")
+        add_fav_btn.set_tooltip_text("Ajouter le dossier actuel aux favoris")
+        add_fav_btn.connect("clicked", lambda _b: self._add_favorite(self._current_dir))
+        fav_header.append(add_fav_btn)
+        sidebar.append(fav_header)
 
         self._sidebar_list = Gtk.ListBox()
         self._sidebar_list.add_css_class("sidebar-list")
         self._sidebar_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
-        self._sidebar_rows: dict[str, Gtk.ListBoxRow] = {}
-
-        for label, icon_name, path in _get_sidebar_places():
-            row = Gtk.ListBoxRow()
-            row.target_path = path  # type: ignore[attr-defined]
-            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            img = Gtk.Image.new_from_icon_name(icon_name)
-            img.set_pixel_size(16)
-            lbl = Gtk.Label(label=label, xalign=0)
-            lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            box.append(img)
-            box.append(lbl)
-            row.set_child(box)
-            self._sidebar_list.append(row)
-            self._sidebar_rows[path] = row
-
         self._sidebar_list.connect("row-selected", self._on_sidebar_row_selected)
+        self._sidebar_rows: dict[str, Gtk.ListBoxRow] = {}
+        self._rebuild_sidebar()
         sidebar.append(self._sidebar_list)
+
+        # Section Emplacements distants (SSH/SMB & Google Drive)
+        remote_lbl = Gtk.Label(label="Réseau & Cloud", xalign=0)
+        remote_lbl.add_css_class("sidebar-section-title")
+        remote_lbl.set_margin_top(12)
+        sidebar.append(remote_lbl)
+
+        net_btn = Gtk.Button()
+        net_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        net_box.append(Gtk.Image.new_from_icon_name("network-server-symbolic"))
+        net_box.append(Gtk.Label(label="Réseau / SSH…", xalign=0))
+        net_btn.set_child(net_box)
+        net_btn.add_css_class("flat")
+        net_btn.connect("clicked", lambda _b: self._prompt_network_connect())
+        sidebar.append(net_btn)
+
+        gdrive_btn = Gtk.Button()
+        gd_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        gd_box.append(Gtk.Image.new_from_icon_name("folder-remote-symbolic"))
+        gd_box.append(Gtk.Label(label="Google Drive", xalign=0))
+        gdrive_btn.set_child(gd_box)
+        gdrive_btn.add_css_class("flat")
+        gdrive_btn.connect("clicked", lambda _b: self._open_google_drive())
+        sidebar.append(gdrive_btn)
+
         paned.set_start_child(sidebar)
 
         # ---- Zone principale (Stack : Colonnes / Liste) ----
@@ -305,7 +317,6 @@ class FinderWindow(Gtk.ApplicationWindow):
         self._content_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self._content_stack.set_transition_duration(120)
 
-        # Vue Miller Columns
         self._miller_scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
         self._miller_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
         self._miller_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0, vexpand=True)
@@ -313,38 +324,27 @@ class FinderWindow(Gtk.ApplicationWindow):
         self._miller_scroll.set_child(self._miller_box)
         self._content_stack.add_named(self._miller_scroll, "columns")
 
-        # Vue Liste
-        list_wrapper = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0, vexpand=True, hexpand=True)
-        header_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        header_row.add_css_class("list-header-bar")
-        col_name = Gtk.Label(label="Nom", xalign=0, hexpand=True)
-        col_mod = Gtk.Label(label="Modifié", xalign=0)
-        col_mod.set_size_request(140, -1)
-        col_size = Gtk.Label(label="Taille", xalign=1)
-        col_size.set_size_request(95, -1)
-        col_type = Gtk.Label(label="Type", xalign=0)
-        col_type.set_size_request(130, -1)
-        for w in (col_name, col_mod, col_size, col_type):
-            header_row.append(w)
-        list_wrapper.append(header_row)
-
-        list_scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
-        list_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        self._list_box = Gtk.ListBox()
-        self._list_box.add_css_class("finder-list-view")
-        self._list_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
-        self._list_box.connect("row-selected", self._on_list_row_selected)
-        self._list_box.connect("row-activated", self._on_list_row_activated)
-        list_scroll.set_child(self._list_box)
-        list_wrapper.append(list_scroll)
-
-        # Clic droit sur la zone vide de la vue liste
-        bg_click = Gtk.GestureClick(button=3)
-        bg_click.connect("pressed", self._on_background_right_click)
-        list_scroll.add_controller(bg_click)
-
-        self._content_stack.add_named(list_wrapper, "list")
+        self._list_view = FileListView(
+            on_selection_change=self._on_list_selection_changed,
+            on_activate=self._on_item_activated,
+            on_right_click=lambda w, x, y, it: self._show_context_menu(w, x, y, it, self._current_dir),
+            on_drop_paths=lambda paths, is_move: self._handle_drop(paths, self._current_dir, is_move),
+        )
+        self._content_stack.add_named(self._list_view, "list")
         paned.set_end_child(self._content_stack)
+
+        # ---- Barre de progression (cachée hors opérations de lot) ----
+        self._progress_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self._progress_box.add_css_class("progress-bar-strip")
+        self._progress_label = Gtk.Label(label="", xalign=0, hexpand=True)
+        self._progress_bar = Gtk.ProgressBar(hexpand=True)
+        self._cancel_batch_btn = Gtk.Button(label="Annuler")
+        self._cancel_batch_btn.connect("clicked", self._on_cancel_batch)
+        self._progress_box.append(self._progress_label)
+        self._progress_box.append(self._progress_bar)
+        self._progress_box.append(self._cancel_batch_btn)
+        self._progress_box.set_visible(False)
+        outer.append(self._progress_box)
 
         # ---- Barre d'état ----
         status_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -353,21 +353,104 @@ class FinderWindow(Gtk.ApplicationWindow):
         self._status_label.set_ellipsize(Pango.EllipsizeMode.END)
         status_bar.append(self._status_label)
 
-        hint_lbl = Gtk.Label(label="Espace : Quick Look  •  Entrée : Ouvrir  •  Clic droit : Actions", xalign=1)
+        hint_lbl = Gtk.Label(label="Espace : Quick Look  •  Ctrl+L : Chemin  •  Ctrl+H : Cachés  •  Ctrl+Z : Annuler", xalign=1)
         status_bar.append(hint_lbl)
+
+        # Bouton Git en bas à droite (branche active + bascule via git switch)
+        self._git_status = GitStatus(is_repo=False)
+        self._git_btn = Gtk.Button(label="")
+        self._git_btn.add_css_class("git-branch-btn")
+        self._git_btn.set_tooltip_text("Changer de branche Git (git switch)")
+        self._git_btn.connect("clicked", self._on_git_btn_clicked)
+        self._git_btn.set_visible(False)
+        status_bar.append(self._git_btn)
+
         outer.append(status_bar)
+
+    def _rebuild_sidebar(self) -> None:
+        row = self._sidebar_list.get_row_at_index(0)
+        while row is not None:
+            self._sidebar_list.remove(row)
+            row = self._sidebar_list.get_row_at_index(0)
+        self._sidebar_rows.clear()
+
+        for fav in self._favorites.items:
+            path = fav["path"]
+            lrow = Gtk.ListBoxRow()
+            lrow.target_path = path  # type: ignore[attr-defined]
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            img = Gtk.Image.new_from_icon_name(fav.get("icon", "folder-symbolic"))
+            img.set_pixel_size(16)
+            lbl = Gtk.Label(label=fav["label"], xalign=0, hexpand=True)
+            lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            box.append(img)
+            box.append(lbl)
+            lrow.set_child(box)
+
+            rclick = Gtk.GestureClick(button=3)
+            rclick.connect(
+                "pressed",
+                lambda g, _n, x, y, p=path, w=lrow: (
+                    g.set_state(Gtk.EventSequenceState.CLAIMED),
+                    self._show_favorite_menu(w, x, y, p),
+                ),
+            )
+            lrow.add_controller(rclick)
+
+            self._sidebar_list.append(lrow)
+            self._sidebar_rows[os.path.abspath(path)] = lrow
+
+    def _show_favorite_menu(self, anchor: Gtk.Widget, x: float, y: float, path: str) -> None:
+        popover = Gtk.Popover()
+        popover.set_has_arrow(False)
+        popover.set_parent(anchor)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        popover.set_pointing_to(rect)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.add_css_class("context-menu-box")
+        rm_btn = Gtk.Button(label="Retirer des favoris")
+        rm_btn.add_css_class("destructive")
+        rm_btn.connect("clicked", lambda _b: (popover.popdown(), self._remove_favorite(path)))
+        box.append(rm_btn)
+        popover.set_child(box)
+        popover.connect("closed", self._on_popover_closed)
+        self._active_popover = popover
+        popover.popup()
+
+    def _add_favorite(self, path: str) -> None:
+        if self._favorites.add(path):
+            self._rebuild_sidebar()
+            self._sync_sidebar_selection(self._current_dir)
+            self._set_status(f"Ajouté aux favoris : {Path(path).name or path}")
+        else:
+            self._set_status("Ce dossier est déjà dans les favoris.")
+
+    def _remove_favorite(self, path: str) -> None:
+        if self._favorites.remove(path):
+            self._rebuild_sidebar()
+            self._sync_sidebar_selection(self._current_dir)
+            self._set_status("Favori retiré.")
 
     def _bind_keyboard_shortcuts(self) -> None:
         key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         key_ctrl.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key_ctrl)
+
+    def _on_destroy(self, _win: Gtk.Widget) -> None:
+        self._cancel_pending_loads()
+        if self._monitor is not None:
+            self._monitor.cancel()
+            self._monitor = None
 
     # ------------------------------------------------------------------
     # Thème & raccourcis clavier
     # ------------------------------------------------------------------
 
-    def _on_toggle_theme(self, _btn: Gtk.Button) -> None:
-        self._dark_theme = not self._dark_theme
+    def set_dark_theme(self, enabled: bool) -> None:
+        self._dark_theme = enabled
         if self._dark_theme:
             self.add_css_class("dark-theme")
             self._theme_btn.set_icon_name("weather-clear-symbolic")
@@ -376,6 +459,21 @@ class FinderWindow(Gtk.ApplicationWindow):
             self._theme_btn.set_icon_name("weather-clear-night-symbolic")
         if self._quicklook is not None:
             self._quicklook.set_dark_theme(self._dark_theme)
+
+    def _on_toggle_theme(self) -> None:
+        new_val = not self._dark_theme
+        self.set_dark_theme(new_val)
+        if self._on_theme_changed is not None:
+            self._on_theme_changed(new_val)
+
+    def _is_text_input_focused(self) -> bool:
+        focus = self.get_focus()
+        if focus is None:
+            return False
+        if isinstance(focus, (Gtk.Editable, Gtk.Text, Gtk.TextView)):
+            return True
+        parent = focus.get_parent()
+        return isinstance(parent, (Gtk.Entry, Gtk.SearchEntry))
 
     def _on_key_pressed(
         self,
@@ -386,73 +484,166 @@ class FinderWindow(Gtk.ApplicationWindow):
     ) -> bool:
         ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
         shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        alt = bool(state & Gdk.ModifierType.ALT_MASK)
 
-        # Ctrl+Espace : déclencher Spotlight
         if ctrl and keyval == Gdk.KEY_space and self._on_toggle_spotlight:
             self._on_toggle_spotlight()
             return True
 
-        # Ne pas intercepter les touches quand l'utilisateur tape dans la recherche
-        focus = self.get_focus()
-        if focus is self._search_entry or (isinstance(focus, Gtk.Text) and focus.get_parent() is self._search_entry):
+        if self._is_text_input_focused():
             if keyval == Gdk.KEY_Escape:
-                self._search_entry.set_text("")
-                self.set_focus(None)
+                if self._editing_path:
+                    self._hide_path_entry()
+                else:
+                    self._search_entry.set_text("")
+                    self.set_focus(None)
                 return True
             return False
 
+        if ctrl and keyval in (Gdk.KEY_l, Gdk.KEY_L):
+            self._show_path_entry()
+            return True
+        if ctrl and keyval in (Gdk.KEY_h, Gdk.KEY_H):
+            self._toggle_hidden()
+            return True
+        if ctrl and keyval in (Gdk.KEY_z, Gdk.KEY_Z):
+            self._perform_undo()
+            return True
+        if alt and keyval == Gdk.KEY_Left:
+            self._on_back_clicked()
+            return True
+        if alt and keyval == Gdk.KEY_Right:
+            self._on_forward_clicked()
+            return True
+        if keyval == Gdk.KEY_BackSpace:
+            self._go_parent()
+            return True
         if keyval == Gdk.KEY_space:
             self._toggle_quicklook()
             return True
-        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
-            if self._selected_path:
-                self._activate_path(self._selected_path)
-                return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and self._selected_path:
+            self._activate_path(self._selected_path)
+            return True
         if ctrl and shift and keyval in (Gdk.KEY_N, Gdk.KEY_n):
             self._prompt_new_folder(self._current_dir)
             return True
         if ctrl and keyval in (Gdk.KEY_f, Gdk.KEY_F):
             self._search_entry.grab_focus()
             return True
-        if ctrl and keyval in (Gdk.KEY_c, Gdk.KEY_C) and self._selected_path:
-            clipboard.set_copy([self._selected_path])
-            self._set_status(f"Copié : {Path(self._selected_path).name}")
+        if ctrl and keyval in (Gdk.KEY_c, Gdk.KEY_C) and self._selected_items:
+            self._copy_selection()
             return True
-        if ctrl and keyval in (Gdk.KEY_x, Gdk.KEY_X) and self._selected_path:
-            clipboard.set_cut([self._selected_path])
-            self._set_status(f"Coupé : {Path(self._selected_path).name}")
+        if ctrl and keyval in (Gdk.KEY_x, Gdk.KEY_X) and self._selected_items:
+            self._cut_selection()
             return True
         if ctrl and keyval in (Gdk.KEY_v, Gdk.KEY_V) and clipboard.has_items():
             self._paste_into(self._current_dir)
             return True
-        if keyval == Gdk.KEY_Delete and self._selected_path:
-            self._trash_target(self._selected_path)
+        if keyval == Gdk.KEY_Delete and self._selected_items:
+            self._trash_selection()
             return True
         if keyval == Gdk.KEY_F2 and self._selected_path:
-            self._prompt_rename(self._selected_path)
+            self._rename_selection()
             return True
         if keyval == Gdk.KEY_F5:
             self._refresh_current_view()
             return True
+        if self._view_mode == "columns" and self._miller_columns:
+            if keyval == Gdk.KEY_Right:
+                col = self._miller_columns[-1]
+                col.move_selection(1 if col.selection.get_selected() == Gtk.INVALID_LIST_POSITION else 0)
+                return True
+            if keyval == Gdk.KEY_Left and len(self._miller_columns) >= 2:
+                parent_col = self._miller_columns[-2]
+                parent_col.list_view.grab_focus()
+                return True
         return False
 
     # ------------------------------------------------------------------
-    # Navigation & Fil d'Ariane
+    # Barre de chemin éditable (Ctrl+L) & fichiers cachés (Ctrl+H)
     # ------------------------------------------------------------------
+
+    def _show_path_entry(self) -> None:
+        self._editing_path = True
+        self._path_entry.set_text(self._current_dir)
+        self._path_stack.set_visible_child_name("entry")
+        self._path_entry.grab_focus()
+        self._path_entry.select_region(0, -1)
+
+    def _hide_path_entry(self) -> None:
+        self._editing_path = False
+        self._path_stack.set_visible_child_name("breadcrumb")
+        self.set_focus(None)
+
+    def _on_path_entry_activate(self, entry: Gtk.Entry) -> None:
+        raw = entry.get_text().strip()
+        self._hide_path_entry()
+        if is_remote_location(raw):
+            self._connect_network_uri(raw)
+            return
+        expanded = os.path.expanduser(raw)
+        if os.path.isdir(expanded):
+            self._navigate_to(expanded, push_history=True)
+        elif os.path.isfile(expanded):
+            self._navigate_to(os.path.dirname(expanded), push_history=True, select_path=expanded)
+        else:
+            self._set_status(f"Chemin introuvable : {raw}")
+
+    def _toggle_hidden(self) -> None:
+        self._show_hidden = not self._show_hidden
+        self._hidden_btn.set_active(self._show_hidden)
+        self._set_status("Fichiers cachés affichés" if self._show_hidden else "Fichiers cachés masqués")
+        self._refresh_current_view()
+
+    def _on_hidden_toggled(self, btn: Gtk.ToggleButton) -> None:
+        val = btn.get_active()
+        if val != self._show_hidden:
+            self._show_hidden = val
+            self._refresh_current_view()
+
+    # ------------------------------------------------------------------
+    # Navigation, Historique & FileMonitor
+    # ------------------------------------------------------------------
+
+    def _cancel_pending_loads(self) -> None:
+        while self._active_cancellables:
+            c = self._active_cancellables.pop()
+            c.cancel()
+
+    def _watch_current_dir(self, path: str) -> None:
+        if self._monitor is not None:
+            self._monitor.cancel()
+        self._monitor = DirectoryMonitor(
+            path,
+            on_changed=lambda changed_path: self._refresh_current_view() if changed_path == self._current_dir else None,
+        )
 
     def _update_nav_buttons(self) -> None:
         self._back_btn.set_sensitive(self._history_index > 0)
         self._fwd_btn.set_sensitive(self._history_index < len(self._history) - 1)
 
-    def _on_back_clicked(self, _btn: Gtk.Button) -> None:
+    def _push_history(self, path: str) -> None:
+        loc = normalize_location(path)
+        self._history = self._history[: self._history_index + 1]
+        if not self._history or self._history[-1] != loc:
+            self._history.append(loc)
+            self._history_index = len(self._history) - 1
+        self._update_nav_buttons()
+
+    def _on_back_clicked(self) -> None:
         if self._history_index > 0:
             self._history_index -= 1
             self._navigate_to(self._history[self._history_index], push_history=False)
 
-    def _on_forward_clicked(self, _btn: Gtk.Button) -> None:
+    def _on_forward_clicked(self) -> None:
         if self._history_index < len(self._history) - 1:
             self._history_index += 1
             self._navigate_to(self._history[self._history_index], push_history=False)
+
+    def _go_parent(self) -> None:
+        parent = parent_location(self._current_dir)
+        if parent != self._current_dir:
+            self._navigate_to(parent, push_history=True, select_path=self._current_dir)
 
     def _on_sidebar_row_selected(
         self,
@@ -462,16 +653,16 @@ class FinderWindow(Gtk.ApplicationWindow):
         if row is None:
             return
         target = getattr(row, "target_path", None)
-        if target and os.path.abspath(target) != os.path.abspath(self._current_dir):
+        if target and normalize_location(target) != normalize_location(self._current_dir):
             self._navigate_to(target, push_history=True)
 
     def _sync_sidebar_selection(self, path: str) -> None:
-        norm = os.path.abspath(path)
-        for sidebar_path, row in self._sidebar_rows.items():
-            if os.path.abspath(sidebar_path) == norm:
-                self._sidebar_list.select_row(row)
-                return
-        self._sidebar_list.unselect_all()
+        norm = normalize_location(path)
+        row = self._sidebar_rows.get(norm)
+        if row is not None:
+            self._sidebar_list.select_row(row)
+        else:
+            self._sidebar_list.unselect_all()
 
     def _update_breadcrumb(self, path: str) -> None:
         child = self._breadcrumb_box.get_first_child()
@@ -480,27 +671,15 @@ class FinderWindow(Gtk.ApplicationWindow):
             self._breadcrumb_box.remove(child)
             child = nxt
 
-        p = Path(os.path.abspath(path))
-        parts = p.parts
-        accum = Path("/")
-
-        for idx, part in enumerate(parts):
-            if idx == 0:
-                accum = Path("/")
-                label = "/"
-            else:
-                accum = accum / part
-                label = part
-
+        crumbs = split_breadcrumbs(path)
+        for idx, (label, target_str) in enumerate(crumbs):
             btn = Gtk.Button(label=label)
             btn.add_css_class("breadcrumb-segment")
-            if idx == len(parts) - 1:
+            if idx == len(crumbs) - 1:
                 btn.add_css_class("current")
-            target_str = str(accum)
             btn.connect("clicked", lambda _b, t=target_str: self._navigate_to(t, push_history=True))
             self._breadcrumb_box.append(btn)
-
-            if idx < len(parts) - 1:
+            if idx < len(crumbs) - 1:
                 sep = Gtk.Label(label="›")
                 sep.add_css_class("breadcrumb-sep")
                 self._breadcrumb_box.append(sep)
@@ -516,25 +695,225 @@ class FinderWindow(Gtk.ApplicationWindow):
         self._search_query = entry.get_text().strip().lower()
         self._refresh_current_view()
 
-    def _navigate_to(self, path: str, push_history: bool = True) -> None:
-        abs_path = os.path.abspath(path)
-        self._current_dir = abs_path
-        self._selected_path = None
+    def _navigate_to(
+        self,
+        path: str,
+        push_history: bool = True,
+        select_path: Optional[str] = None,
+    ) -> None:
+        loc = normalize_location(path)
+        self._current_dir = loc
+        self._selected_path = select_path
+        self._pending_select_path = select_path
+        self._selected_items = []
 
         if push_history:
-            # Tronquer le futur si on navigue depuis le milieu de l'historique
-            self._history = self._history[: self._history_index + 1]
-            if not self._history or self._history[-1] != abs_path:
-                self._history.append(abs_path)
-                self._history_index = len(self._history) - 1
+            self._push_history(loc)
+        else:
+            self._update_nav_buttons()
 
-        self._update_nav_buttons()
-        self._update_breadcrumb(abs_path)
-        self._sync_sidebar_selection(abs_path)
-        self._set_status(abs_path)
+        self._update_breadcrumb(loc)
+        self._sync_sidebar_selection(loc)
+        if not is_remote_location(loc):
+            self._watch_current_dir(loc)
+        self._refresh_git_status(loc)
+        self._set_status(loc)
         self._refresh_current_view()
 
-    def _refresh_current_view(self) -> None:
+    # ------------------------------------------------------------------
+    # Git, Réseau (SSH/SMB GVfs) & Google Drive (rclone)
+    # ------------------------------------------------------------------
+
+    def _refresh_git_status(self, location: str) -> None:
+        if is_remote_location(location):
+            self._git_status = GitStatus(is_repo=False)
+            self._git_btn.set_visible(False)
+            return
+
+        def on_status(status: GitStatus) -> None:
+            if not status.is_repo:
+                self._git_status = status
+                self._git_btn.set_visible(False)
+                return
+            self._git_status = status
+            dirty_dot = " •" if status.dirty else ""
+            self._git_btn.set_label(f"⎇ {status.branch}{dirty_dot}")
+            self._git_btn.set_visible(True)
+
+        get_git_status_async(location, on_status)
+
+    def _on_git_btn_clicked(self, btn: Gtk.Button) -> None:
+        status = self._git_status
+        if not status.is_repo or not status.branches:
+            return
+        if self._active_popover is not None:
+            old = self._active_popover
+            self._active_popover = None
+            old.popdown()
+        popover = Gtk.Popover()
+        popover.set_has_arrow(True)
+        popover.set_parent(btn)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.add_css_class("context-menu-box")
+
+        title = Gtk.Label(label="Branches locales (git switch)", xalign=0)
+        title.add_css_class("sidebar-section-title")
+        box.append(title)
+
+        for branch in status.branches:
+            label = f"● {branch}" if branch == status.branch else f"   {branch}"
+            b = Gtk.Button(label=label)
+            b.set_halign(Gtk.Align.FILL)
+            lbl = b.get_child()
+            if isinstance(lbl, Gtk.Label):
+                lbl.set_xalign(0)
+            b.set_sensitive(branch != status.branch)
+            b.connect(
+                "clicked",
+                lambda _b, br=branch, root=status.repo_root: (
+                    popover.popdown(),
+                    self._switch_git_branch(root, br),
+                ),
+            )
+            box.append(b)
+
+        popover.set_child(box)
+        popover.connect("closed", self._on_popover_closed)
+        self._active_popover = popover
+        popover.popup()
+
+    def _switch_git_branch(self, repo_root: str, branch: str) -> None:
+        self._set_status(f"Bascule Git vers « {branch} »…")
+
+        def on_done(ok: bool, msg: str) -> None:
+            self._set_status(msg if ok else f"Erreur Git : {msg}")
+            self._refresh_git_status(self._current_dir)
+            if ok:
+                self._refresh_current_view()
+
+        switch_branch_async(repo_root, branch, on_done)
+
+    def _prompt_network_connect(self) -> None:
+        self._show_name_dialog(
+            title="Connexion réseau (SSH / SMB)",
+            prompt="Adresse distante (sftp://utilisateur@hôte/ ou smb://serveur/partage) :",
+            initial_value="sftp://",
+            confirm_label="Connecter",
+            on_confirm=self._connect_network_uri,
+        )
+
+    def _connect_network_uri(self, raw_uri: str) -> None:
+        uri, err = normalize_network_uri(raw_uri)
+        if uri is None:
+            self._set_status(err)
+            return
+        self._set_status(f"Connexion à {uri}…")
+        mount_network_uri_async(
+            uri=uri,
+            parent=self,
+            on_success=lambda mounted: self._navigate_to(mounted, push_history=True),
+            on_error=lambda msg: self._set_status(msg),
+        )
+
+    def _open_google_drive(self) -> None:
+        self._set_status("Vérification de rclone / Google Drive…")
+
+        def on_remotes(status: object) -> None:
+            from gdrive_rclone import RcloneStatus
+
+            assert isinstance(status, RcloneStatus)
+            if not status.installed or status.offline or not status.remotes:
+                msg = status.error or setup_instructions()
+                self._show_info_dialog("Google Drive (rclone)", msg)
+                self._set_status(status.error or "Aucun remote Google Drive configuré.")
+                return
+            self._show_gdrive_browser(status.remotes[0], "")
+
+        list_drive_remotes_async(on_remotes)
+
+    def _show_gdrive_browser(self, remote: str, subpath: str) -> None:
+        dialog = Gtk.Window(
+            title=f"Google Drive — {remote}:{subpath}",
+            transient_for=self,
+            modal=False,
+            default_width=540,
+            default_height=420,
+        )
+        dialog.add_css_class("mac-window")
+        if self._dark_theme:
+            dialog.add_css_class("dark-theme")
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.set_margin_top(12)
+        root.set_margin_bottom(12)
+        root.set_margin_start(12)
+        root.set_margin_end(12)
+
+        status_lbl = Gtk.Label(label="Chargement…", xalign=0)
+        status_lbl.add_css_class("meta-dim")
+        root.append(status_lbl)
+
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        lb = Gtk.ListBox()
+        scroll.set_child(lb)
+        root.append(scroll)
+
+        def on_items(items: list[dict], offline: bool, err: str) -> None:
+            if err:
+                status_lbl.set_text(err)
+                status_lbl.add_css_class("permission-error-label")
+                return
+            status_lbl.set_text(f"{len(items)} élément(s) dans {remote}:{subpath}")
+            for it in items:
+                row = Gtk.ListBoxRow()
+                h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                is_dir = bool(it.get("IsDir"))
+                h.append(Gtk.Image.new_from_icon_name("folder-symbolic" if is_dir else "text-x-generic-symbolic"))
+                h.append(Gtk.Label(label=str(it.get("Name", "")), xalign=0, hexpand=True))
+                row.set_child(h)
+                row.drive_item = it  # type: ignore[attr-defined]
+                lb.append(row)
+
+        lb.connect(
+            "row-activated",
+            lambda _lb, row: (
+                dialog.close(),
+                self._show_gdrive_browser(remote, f"{subpath}/{row.drive_item['Name']}".strip("/")),
+            )
+            if row.drive_item.get("IsDir")
+            else None,
+        )
+        lsjson_remote_async(remote, subpath, on_items)
+        dialog.set_child(root)
+        dialog.present()
+
+    def _show_info_dialog(self, title: str, message: str) -> None:
+        dialog = Gtk.Window(title=title, transient_for=self, modal=True, default_width=460, resizable=False)
+        dialog.add_css_class("mac-window")
+        if self._dark_theme:
+            dialog.add_css_class("dark-theme")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(18)
+        box.set_margin_bottom(16)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+        lbl = Gtk.Label(label=message, xalign=0, wrap=True)
+        lbl.set_selectable(True)
+        box.append(lbl)
+
+        ok_btn = Gtk.Button(label="Fermer", halign=Gtk.Align.END)
+        ok_btn.connect("clicked", lambda _b: dialog.close())
+        box.append(ok_btn)
+        dialog.set_child(box)
+        dialog.present()
+
+    def _refresh_current_view(self, select_path: Optional[str] = None) -> None:
+        if select_path is not None:
+            self._pending_select_path = normalize_location(select_path)
+        elif self._selected_path is not None:
+            self._pending_select_path = normalize_location(self._selected_path)
+
         if self._view_mode == "columns":
             self._rebuild_miller_from_path(self._current_dir)
         else:
@@ -544,13 +923,13 @@ class FinderWindow(Gtk.ApplicationWindow):
         self._status_label.set_text(text)
 
     # ------------------------------------------------------------------
-    # Vue en Colonnes (Miller Columns)
+    # Vue en Colonnes (Miller Columns — Gtk.ListView)
     # ------------------------------------------------------------------
 
     def _clear_miller_columns_from(self, index: int) -> None:
         while len(self._miller_columns) > index:
-            _, widget, _ = self._miller_columns.pop()
-            self._miller_box.remove(widget)
+            col = self._miller_columns.pop()
+            self._miller_box.remove(col)
         self._remove_preview_column()
 
     def _remove_preview_column(self) -> None:
@@ -559,31 +938,30 @@ class FinderWindow(Gtk.ApplicationWindow):
             self._preview_widget = None
 
     def _rebuild_miller_from_path(self, target_dir: str) -> None:
-        """Construit les colonnes Miller en partant d'une racine logique (Accueil ou /)."""
+        self._cancel_pending_loads()
         self._dir_load_token += 1
         token = self._dir_load_token
         self._clear_miller_columns_from(0)
 
-        abs_target = os.path.abspath(target_dir)
-        home = os.path.abspath(str(Path.home()))
-
-        chain: list[str] = []
-        if abs_target == home:
-            chain = [home]
-        elif abs_target.startswith(home + os.sep):
-            chain = [home]
-            rel_parts = Path(abs_target).relative_to(home).parts
-            cur = Path(home)
-            for part in rel_parts:
-                cur = cur / part
-                chain.append(str(cur))
+        if is_remote_location(target_dir):
+            chain = [crumb_target for _, crumb_target in split_breadcrumbs(target_dir)]
         else:
-            p = Path(abs_target)
-            cur = Path("/")
-            chain.append("/")
-            for part in p.parts[1:]:
-                cur = cur / part
-                chain.append(str(cur))
+            abs_target = os.path.abspath(target_dir)
+            home = os.path.abspath(str(Path.home()))
+            if abs_target == home:
+                chain = [home]
+            elif abs_target.startswith(home + os.sep):
+                chain = [home]
+                cur = Path(home)
+                for part in Path(abs_target).relative_to(home).parts:
+                    cur = cur / part
+                    chain.append(str(cur))
+            else:
+                chain = ["/"]
+                cur = Path("/")
+                for part in Path(abs_target).parts[1:]:
+                    cur = cur / part
+                    chain.append(str(cur))
 
         for idx, col_path in enumerate(chain):
             highlight = chain[idx + 1] if idx + 1 < len(chain) else None
@@ -598,236 +976,82 @@ class FinderWindow(Gtk.ApplicationWindow):
         token: Optional[int] = None,
     ) -> None:
         col_index = len(self._miller_columns)
-
-        col_scroll = Gtk.ScrolledWindow(vexpand=True)
-        col_scroll.add_css_class("miller-column")
-        col_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        col_scroll.set_min_content_width(235)
-        col_scroll.set_size_request(235, -1)
-
-        listbox = Gtk.ListBox()
-        listbox.add_css_class("miller-list")
-        listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
-        listbox.col_index = col_index  # type: ignore[attr-defined]
-        listbox.dir_path = dir_path  # type: ignore[attr-defined]
-
-        placeholder = Gtk.Label(label="Chargement…")
-        placeholder.add_css_class("empty-state-label")
-        placeholder.set_margin_top(24)
-        listbox.append(placeholder)
-
-        col_scroll.set_child(listbox)
-
-        # Clic droit sur le fond de la colonne
-        bg_click = Gtk.GestureClick(button=3)
-        bg_click.connect("pressed", lambda g, n, x, y, d=dir_path: self._show_context_menu(col_scroll, x, y, None, d))
-        col_scroll.add_controller(bg_click)
-
-        self._miller_box.append(col_scroll)
-        self._miller_columns.append((dir_path, col_scroll, listbox))
+        col = MillerColumn(
+            dir_path=dir_path,
+            col_index=col_index,
+            on_select=self._on_miller_item_selected,
+            on_activate=self._on_item_activated,
+            on_right_click=self._show_context_menu,
+            on_drop_paths=self._handle_drop,
+        )
+        self._miller_box.append(col)
+        self._miller_columns.append(col)
 
         expected_token = token if token is not None else self._dir_load_token
         search_q = self._search_query if os.path.abspath(dir_path) == os.path.abspath(self._current_dir) else ""
 
-        def loader() -> None:
-            entries, err = _scan_directory(dir_path)
-            GLib.idle_add(
-                self._populate_miller_column,
-                expected_token,
-                listbox,
-                dir_path,
-                entries,
-                err,
-                highlight_path,
-                search_q,
-            )
+        def on_done(items: list[FileItem], err: Optional[str]) -> None:
+            if expected_token != self._dir_load_token:
+                return
+            filtered = [it for it in items if search_q in it.name.lower()] if search_q else items
+            empty_txt = "Aucun résultat" if search_q else "Dossier vide"
+            col.set_entries(filtered, error=err, empty_text=empty_txt)
 
-        threading.Thread(target=loader, daemon=True).start()
+            if os.path.abspath(dir_path) == os.path.abspath(self._current_dir) and not err:
+                suffix = f" (filtre : « {search_q} »)" if search_q else ""
+                self._set_status(f"{len(filtered)} élément(s) dans {dir_path}{suffix}")
 
-    def _populate_miller_column(
-        self,
-        token: int,
-        listbox: Gtk.ListBox,
-        dir_path: str,
-        entries: list[DirEntryInfo],
-        error: Optional[str],
-        highlight_path: Optional[str],
-        search_q: str,
-    ) -> bool:
-        if token != self._dir_load_token:
-            return False
+            if highlight_path:
+                col.select_path_silently(highlight_path)
+            elif self._pending_select_path and os.path.abspath(os.path.dirname(self._pending_select_path)) == os.path.abspath(dir_path):
+                restored = col.select_path_silently(self._pending_select_path)
+                self._pending_select_path = None
+                if restored is not None:
+                    self._selected_items = [restored]
+                    self._selected_path = restored.path
+                    if not restored.is_dir:
+                        self._show_metadata_column(restored)
 
-        # Vider le placeholder
-        row = listbox.get_row_at_index(0)
-        while row is not None:
-            listbox.remove(row)
-            row = listbox.get_row_at_index(0)
-
-        if error:
-            err_lbl = Gtk.Label(label=error, wrap=True, xalign=0.5)
-            err_lbl.add_css_class("permission-error-label")
-            err_lbl.set_margin_top(20)
-            err_lbl.set_margin_start(12)
-            err_lbl.set_margin_end(12)
-            listbox.append(err_lbl)
-            return False
-
-        filtered = [e for e in entries if search_q in e.name.lower()] if search_q else entries
-
-        if os.path.abspath(dir_path) == os.path.abspath(self._current_dir):
-            suffix = f" (filtre : « {search_q} »)" if search_q else ""
-            self._set_status(f"{len(filtered)} élément(s) dans {dir_path}{suffix}")
-
-        if not filtered:
-            empty_lbl = Gtk.Label(label="Dossier vide" if not search_q else "Aucun résultat")
-            empty_lbl.add_css_class("empty-state-label")
-            empty_lbl.set_margin_top(24)
-            listbox.append(empty_lbl)
-            return False
-
-        row_to_select: Optional[Gtk.ListBoxRow] = None
-        for entry in filtered:
-            lrow = self._create_miller_row(entry, dir_path)
-            listbox.append(lrow)
-            if highlight_path and os.path.abspath(entry.path) == os.path.abspath(highlight_path):
-                row_to_select = lrow
-
-        # Connecter les signaux après le remplissage pour éviter les déclenchements intempestifs
-        listbox.connect("row-selected", self._on_miller_row_selected)
-        listbox.connect("row-activated", self._on_miller_row_activated)
-
-        if row_to_select is not None:
-            listbox.select_row(row_to_select)
-
-        return False
-
-    def _create_miller_row(self, entry: DirEntryInfo, parent_dir: str) -> Gtk.ListBoxRow:
-        row = Gtk.ListBoxRow()
-        row.entry = entry  # type: ignore[attr-defined]
-        row.parent_dir = parent_dir  # type: ignore[attr-defined]
-
-        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        icon = Gtk.Image.new_from_gicon(get_file_gicon(entry.path))
-        icon.set_pixel_size(16)
-        box.append(icon)
-
-        name_lbl = Gtk.Label(label=entry.name, xalign=0, hexpand=True)
-        name_lbl.add_css_class("miller-row-name")
-        name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        box.append(name_lbl)
-
-        if entry.is_dir:
-            chev = Gtk.Image.new_from_icon_name("pan-end-symbolic")
-            chev.add_css_class("miller-row-chevron")
-            chev.set_pixel_size(14)
-            box.append(chev)
-
-        row.set_child(box)
-
-        # Clic droit sur la ligne
-        rclick = Gtk.GestureClick(button=3)
-        rclick.connect(
-            "pressed",
-            lambda _g, _n, x, y, r=row, e=entry, pd=parent_dir: self._on_row_right_click(r, x, y, e, pd),
+        cancellable = enumerate_directory_async(
+            dir_path,
+            show_hidden=self._show_hidden,
+            on_done=on_done,
         )
-        row.add_controller(rclick)
+        self._active_cancellables.append(cancellable)
 
-        # Double-clic sur fichier/dossier
-        dclick = Gtk.GestureClick(button=1)
-        dclick.connect(
-            "pressed",
-            lambda _g, n_press, _x, _y, e=entry: self._activate_path(e.path) if n_press == 2 else None,
-        )
-        row.add_controller(dclick)
-
-        return row
-
-    def _on_miller_row_selected(
-        self,
-        listbox: Gtk.ListBox,
-        row: Optional[Gtk.ListBoxRow],
-    ) -> None:
-        if row is None or not hasattr(row, "entry"):
+    def _on_miller_item_selected(self, col_index: int, item: Optional[FileItem]) -> None:
+        if item is None:
             return
-        entry: DirEntryInfo = row.entry  # type: ignore[attr-defined]
-        col_index: int = listbox.col_index  # type: ignore[attr-defined]
-
-        self._selected_path = entry.path
+        self._selected_items = [item]
+        self._selected_path = item.path
         self._clear_miller_columns_from(col_index + 1)
 
-        if entry.is_dir:
-            self._current_dir = os.path.abspath(entry.path)
+        if item.is_dir:
+            self._current_dir = os.path.abspath(item.path)
+            self._push_history(self._current_dir)
             self._update_breadcrumb(self._current_dir)
             self._sync_sidebar_selection(self._current_dir)
-            self._append_miller_column(entry.path, token=self._dir_load_token)
+            self._watch_current_dir(self._current_dir)
+            self._append_miller_column(item.path, token=self._dir_load_token)
         else:
-            self._current_dir = os.path.abspath(os.path.dirname(entry.path))
-            self._update_breadcrumb(self._current_dir)
-            self._show_metadata_column(entry)
+            parent = os.path.abspath(os.path.dirname(item.path))
+            if parent != self._current_dir:
+                self._current_dir = parent
+                self._push_history(parent)
+                self._update_breadcrumb(parent)
+                self._watch_current_dir(parent)
+            self._show_metadata_column(item)
 
+        self._sync_quicklook_if_open(item.path)
         self._scroll_miller_right()
 
-    def _on_miller_row_activated(
-        self,
-        _listbox: Gtk.ListBox,
-        row: Gtk.ListBoxRow,
-    ) -> None:
-        if hasattr(row, "entry"):
-            self._activate_path(row.entry.path)  # type: ignore[attr-defined]
-
-    def _show_metadata_column(self, entry: DirEntryInfo) -> None:
-        """Affiche les métadonnées d'un fichier dans la colonne de droite."""
+    def _show_metadata_column(self, item: FileItem) -> None:
         self._remove_preview_column()
-
-        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        panel.add_css_class("preview-column")
-        panel.set_size_request(270, -1)
-
-        icon = Gtk.Image.new_from_gicon(get_file_gicon(entry.path))
-        icon.set_pixel_size(72)
-        icon.set_halign(Gtk.Align.CENTER)
-        icon.set_margin_top(12)
-        panel.append(icon)
-
-        name_lbl = Gtk.Label(label=entry.name, wrap=True, justify=Gtk.Justification.CENTER)
-        name_lbl.add_css_class("preview-filename")
-        panel.append(name_lbl)
-
-        sep = Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL)
-        panel.append(sep)
-
-        mime = get_mime_type(entry.path)
-        grid = Gtk.Grid(column_spacing=12, row_spacing=7)
-        rows = [
-            ("Taille", format_size(entry.size) if not entry.error else entry.error),
-            ("Modifié", format_mtime(entry.mtime) if entry.mtime else "—"),
-            ("Type MIME", mime),
-            ("Permissions", format_permissions(entry.mode) if entry.mode else "—"),
-        ]
-        for idx, (k, v) in enumerate(rows):
-            kl = Gtk.Label(label=k, xalign=1)
-            kl.add_css_class("preview-key")
-            vl = Gtk.Label(label=v, xalign=0, wrap=True)
-            vl.add_css_class("preview-val")
-            vl.set_selectable(True)
-            grid.attach(kl, 0, idx, 1, 1)
-            grid.attach(vl, 1, idx, 1, 1)
-        panel.append(grid)
-
-        actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.CENTER)
-        actions.set_margin_top(14)
-
-        ql_btn = Gtk.Button(label="Aperçu")
-        ql_btn.set_tooltip_text("Ouvrir Quick Look (Espace)")
-        ql_btn.connect("clicked", lambda _b, p=entry.path: self._open_quicklook(p))
-        actions.append(ql_btn)
-
-        open_btn = Gtk.Button(label="Ouvrir")
-        open_btn.set_tooltip_text("Ouvrir avec l'application par défaut")
-        open_btn.connect("clicked", lambda _b, p=entry.path: self._activate_path(p))
-        actions.append(open_btn)
-        panel.append(actions)
-
+        panel = MetadataPreviewPanel(
+            item=item,
+            on_quicklook=self._open_quicklook,
+            on_open=self._activate_path,
+        )
         self._preview_widget = panel
         self._miller_box.append(panel)
 
@@ -840,130 +1064,52 @@ class FinderWindow(Gtk.ApplicationWindow):
         GLib.timeout_add(60, do_scroll)
 
     # ------------------------------------------------------------------
-    # Vue Liste
+    # Vue Liste (Gtk.ColumnView triable + multi-sélection)
     # ------------------------------------------------------------------
 
     def _load_list_view(self, dir_path: str) -> None:
+        self._cancel_pending_loads()
         self._dir_load_token += 1
         token = self._dir_load_token
         search_q = self._search_query
+        self._list_view.set_loading()
 
-        row = self._list_box.get_row_at_index(0)
-        while row is not None:
-            self._list_box.remove(row)
-            row = self._list_box.get_row_at_index(0)
+        def on_done(items: list[FileItem], err: Optional[str]) -> None:
+            if token != self._dir_load_token:
+                return
+            filtered = [it for it in items if search_q in it.name.lower()] if search_q else items
+            empty_txt = "Aucun résultat" if search_q else "Dossier vide"
+            self._list_view.set_entries(filtered, error=err, empty_text=empty_txt)
+            if not err:
+                self._set_status(f"{len(filtered)} élément(s) dans {dir_path}")
+            if self._pending_select_path:
+                restored = self._list_view.select_path_silently(self._pending_select_path)
+                self._pending_select_path = None
+                if restored is not None:
+                    self._selected_items = [restored]
+                    self._selected_path = restored.path
 
-        def loader() -> None:
-            entries, err = _scan_directory(dir_path)
-            GLib.idle_add(self._populate_list_view, token, dir_path, entries, err, search_q)
+        cancellable = enumerate_directory_async(
+            dir_path,
+            show_hidden=self._show_hidden,
+            on_done=on_done,
+        )
+        self._active_cancellables.append(cancellable)
 
-        threading.Thread(target=loader, daemon=True).start()
-
-    def _populate_list_view(
-        self,
-        token: int,
-        dir_path: str,
-        entries: list[DirEntryInfo],
-        error: Optional[str],
-        search_q: str,
-    ) -> bool:
-        if token != self._dir_load_token:
-            return False
-
-        row = self._list_box.get_row_at_index(0)
-        while row is not None:
-            self._list_box.remove(row)
-            row = self._list_box.get_row_at_index(0)
-
-        if error:
-            err_lbl = Gtk.Label(label=error, wrap=True)
-            err_lbl.add_css_class("permission-error-label")
-            err_lbl.set_margin_top(24)
-            self._list_box.append(err_lbl)
-            return False
-
-        filtered = [e for e in entries if search_q in e.name.lower()] if search_q else entries
-        self._set_status(f"{len(filtered)} élément(s) dans {dir_path}")
-
-        if not filtered:
-            empty_lbl = Gtk.Label(label="Dossier vide" if not search_q else "Aucun résultat")
-            empty_lbl.add_css_class("empty-state-label")
-            empty_lbl.set_margin_top(24)
-            self._list_box.append(empty_lbl)
-            return False
-
-        for entry in filtered:
-            lrow = Gtk.ListBoxRow()
-            lrow.entry = entry  # type: ignore[attr-defined]
-
-            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-
-            name_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, hexpand=True)
-            icon = Gtk.Image.new_from_gicon(get_file_gicon(entry.path))
-            icon.set_pixel_size(18)
-            name_lbl = Gtk.Label(label=entry.name, xalign=0, hexpand=True)
-            name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            name_box.append(icon)
-            name_box.append(name_lbl)
-            hbox.append(name_box)
-
-            mod_lbl = Gtk.Label(label=format_mtime(entry.mtime) if entry.mtime else "—", xalign=0)
-            mod_lbl.add_css_class("meta-dim")
-            mod_lbl.set_size_request(140, -1)
-            hbox.append(mod_lbl)
-
-            size_txt = "—" if entry.is_dir else (entry.error or format_size(entry.size))
-            size_lbl = Gtk.Label(label=size_txt, xalign=1)
-            size_lbl.add_css_class("meta-dim")
-            size_lbl.set_size_request(95, -1)
-            hbox.append(size_lbl)
-
-            type_txt = "Dossier" if entry.is_dir else get_mime_type(entry.path).split("/")[-1]
-            type_lbl = Gtk.Label(label=type_txt, xalign=0)
-            type_lbl.add_css_class("meta-dim")
-            type_lbl.set_size_request(130, -1)
-            type_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            hbox.append(type_lbl)
-
-            lrow.set_child(hbox)
-
-            rclick = Gtk.GestureClick(button=3)
-            rclick.connect(
-                "pressed",
-                lambda _g, _n, x, y, r=lrow, e=entry, pd=dir_path: self._on_row_right_click(r, x, y, e, pd),
-            )
-            lrow.add_controller(rclick)
-
-            dclick = Gtk.GestureClick(button=1)
-            dclick.connect(
-                "pressed",
-                lambda _g, n_press, _x, _y, e=entry: self._activate_path(e.path) if n_press == 2 else None,
-            )
-            lrow.add_controller(dclick)
-
-            self._list_box.append(lrow)
-
-        return False
-
-    def _on_list_row_selected(
-        self,
-        _listbox: Gtk.ListBox,
-        row: Optional[Gtk.ListBoxRow],
-    ) -> None:
-        if row is not None and hasattr(row, "entry"):
-            self._selected_path = row.entry.path  # type: ignore[attr-defined]
-
-    def _on_list_row_activated(
-        self,
-        _listbox: Gtk.ListBox,
-        row: Gtk.ListBoxRow,
-    ) -> None:
-        if hasattr(row, "entry"):
-            self._activate_path(row.entry.path)  # type: ignore[attr-defined]
+    def _on_list_selection_changed(self, items: list[FileItem]) -> None:
+        self._selected_items = items
+        self._selected_path = items[0].path if items else None
+        if len(items) > 1:
+            self._set_status(f"{len(items)} éléments sélectionnés")
+        if items:
+            self._sync_quicklook_if_open(items[0].path)
 
     # ------------------------------------------------------------------
-    # Actions fichiers, Quick Look & Menu contextuel
+    # Actions fichiers, Undo, Ouvrir avec, Drag & Drop, Quick Look
     # ------------------------------------------------------------------
+
+    def _on_item_activated(self, item: FileItem) -> None:
+        self._activate_path(item.path)
 
     def _activate_path(self, path: str) -> None:
         if os.path.isdir(path):
@@ -973,6 +1119,11 @@ class FinderWindow(Gtk.ApplicationWindow):
             if not ok:
                 self._set_status(err)
 
+    def _sync_quicklook_if_open(self, path: str) -> None:
+        if self._quicklook is not None and self._quicklook.get_visible():
+            if self._quicklook.current_path != path:
+                self._quicklook.preview_path(path, present=False)
+
     def _toggle_quicklook(self) -> None:
         if self._quicklook is not None and self._quicklook.get_visible():
             if self._selected_path and self._quicklook.current_path != self._selected_path:
@@ -980,152 +1131,182 @@ class FinderWindow(Gtk.ApplicationWindow):
             else:
                 self._quicklook.set_visible(False)
             return
-
-        if not self._selected_path:
-            return
-        self._open_quicklook(self._selected_path)
+        if self._selected_path:
+            self._open_quicklook(self._selected_path)
 
     def _open_quicklook(self, path: str) -> None:
         if self._quicklook is None:
             self._quicklook = QuickLookWindow(parent=self, dark_theme=self._dark_theme)
         self._quicklook.preview_path(path)
 
-    def _on_row_right_click(
-        self,
-        row: Gtk.ListBoxRow,
-        x: float,
-        y: float,
-        entry: DirEntryInfo,
-        parent_dir: str,
-    ) -> None:
-        parent_list = row.get_parent()
-        if isinstance(parent_list, Gtk.ListBox):
-            parent_list.select_row(row)
-        self._selected_path = entry.path
-        self._show_context_menu(row, x, y, entry, parent_dir)
+    def _copy_selection(self) -> None:
+        paths = [it.path for it in self._selected_items]
+        if paths:
+            clipboard.set_copy(paths)
+            self._set_status(f"{len(paths)} élément(s) copié(s)")
 
-    def _on_background_right_click(
-        self,
-        gesture: Gtk.GestureClick,
-        _n_press: int,
-        x: float,
-        y: float,
-    ) -> None:
-        widget = gesture.get_widget()
-        if widget is not None:
-            self._show_context_menu(widget, x, y, None, self._current_dir)
+    def _cut_selection(self) -> None:
+        paths = [it.path for it in self._selected_items]
+        if paths:
+            clipboard.set_cut(paths)
+            self._set_status(f"{len(paths)} élément(s) coupé(s)")
 
-    def _show_context_menu(
-        self,
-        anchor: Gtk.Widget,
-        x: float,
-        y: float,
-        entry: Optional[DirEntryInfo],
-        target_dir: str,
-    ) -> None:
-        if self._active_popover is not None:
-            self._active_popover.popdown()
-            self._active_popover.unparent()
-            self._active_popover = None
+    def _rename_selection(self) -> None:
+        if self._selected_path:
+            self._prompt_rename(self._selected_path)
 
-        popover = Gtk.Popover()
-        popover.set_has_arrow(False)
-        popover.set_parent(anchor)
+    def _trash_selection(self) -> None:
+        paths = [it.path for it in self._selected_items] or ([self._selected_path] if self._selected_path else [])
+        for target in paths:
+            self._trash_target(target)
 
-        rect = Gdk.Rectangle()
-        rect.x = int(x)
-        rect.y = int(y)
-        rect.width = 1
-        rect.height = 1
-        popover.set_pointing_to(rect)
-
-        menu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        menu_box.add_css_class("context-menu-box")
-
-        def add_item(
-            label: str,
-            callback: Callable[[], None],
-            sensitive: bool = True,
-            destructive: bool = False,
-        ) -> None:
-            btn = Gtk.Button(label=label)
-            btn.set_halign(Gtk.Align.FILL)
-            lbl = btn.get_child()
-            if isinstance(lbl, Gtk.Label):
-                lbl.set_xalign(0)
-            btn.set_sensitive(sensitive)
-            if destructive:
-                btn.add_css_class("destructive")
-
-            def on_click(_b: Gtk.Button) -> None:
-                popover.popdown()
-                callback()
-
-            btn.connect("clicked", on_click)
-            menu_box.append(btn)
-
-        paste_dir = entry.path if (entry and entry.is_dir) else target_dir
-
-        if entry is not None:
-            add_item("Ouvrir", lambda: self._activate_path(entry.path))
-            add_item("Aperçu rapide (Espace)", lambda: self._open_quicklook(entry.path))
-            menu_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-
-        add_item("Ouvrir un terminal ici", lambda: self._open_terminal(paste_dir))
-        add_item("Nouveau dossier…", lambda: self._prompt_new_folder(paste_dir))
-        menu_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-
-        if entry is not None:
-            add_item(
-                "Copier",
-                lambda: (clipboard.set_copy([entry.path]), self._set_status(f"Copié : {entry.name}")),
+    def _perform_undo(self) -> None:
+        entry = self._undo.pop()
+        if entry is None:
+            self._set_status("Rien à annuler.")
+            return
+        if entry.kind == "rename":
+            old_name = Path(entry.src).name
+            rename_item_async(
+                entry.dst,
+                old_name,
+                on_success=lambda res: (
+                    self._set_status(f"Annulé : {entry.label}"),
+                    self._refresh_current_view(select_path=res),
+                ),
+                on_error=lambda err: self._set_status(f"Impossible d'annuler : {err}"),
             )
-            add_item(
-                "Couper",
-                lambda: (clipboard.set_cut([entry.path]), self._set_status(f"Coupé : {entry.name}")),
+        elif entry.kind == "mkdir":
+            trash_item_async(
+                entry.dst,
+                on_success=lambda _res: (
+                    self._set_status(f"Annulé : {entry.label}"),
+                    self._refresh_current_view(),
+                ),
+                on_error=lambda err: self._set_status(f"Impossible d'annuler : {err}"),
             )
+        elif entry.kind == "move":
+            dest_parent = str(Path(entry.src).parent)
+            self._run_batch_with_progress("cut", [entry.dst], dest_parent)
 
-        add_item(
-            "Coller",
-            lambda: self._paste_into(paste_dir),
-            sensitive=clipboard.has_items(),
-        )
+    def _handle_drop(self, paths: list[str], dest_dir: str, is_move: bool) -> None:
+        mode = "cut" if is_move else "copy"
+        self._run_batch_with_progress(mode, paths, dest_dir)
 
-        if entry is not None:
-            menu_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-            add_item("Renommer…", lambda: self._prompt_rename(entry.path))
-            add_item("Mettre à la corbeille", lambda: self._trash_target(entry.path), destructive=True)
+    def _run_batch_with_progress(self, mode: str, sources: list[str], dest_dir: str) -> None:
+        if not sources:
+            return
+        self._batch_cancel = threading.Event()
+        cancel_ev = self._batch_cancel
+        verb = "Déplacement" if mode == "cut" else "Copie"
+        self._progress_label.set_text(f"{verb} de {len(sources)} élément(s)…")
+        self._progress_bar.set_fraction(0.0)
+        self._progress_box.set_visible(True)
 
-        popover.set_child(menu_box)
-        popover.connect("closed", self._on_popover_closed)
-        self._active_popover = popover
-        popover.popup()
+        def worker() -> None:
+            succeeded: list[str] = []
+            failed: list[tuple[str, str]] = []
+            total = len(sources)
+            for idx, src in enumerate(sources):
+                if cancel_ev.is_set():
+                    failed.append((src, "Annulé par l'utilisateur"))
+                    break
+                batch = paste_batch_sync(mode, [src], dest_dir)
+                succeeded.extend(batch.succeeded)
+                failed.extend(batch.failed)
+                frac = (idx + 1) / total
+                GLib.idle_add(self._progress_bar.set_fraction, frac)
+                if mode == "cut" and batch.succeeded:
+                    GLib.idle_add(
+                        self._undo.push,
+                        UndoEntry(kind="move", src=src, dst=batch.succeeded[0], label=f"déplacement de {Path(src).name}"),
+                    )
 
-    def _on_popover_closed(self, popover: Gtk.Popover) -> None:
-        if popover is self._active_popover:
-            GLib.idle_add(self._cleanup_popover, popover)
+            GLib.idle_add(self._on_batch_finished, mode, sources, succeeded, failed, dest_dir)
 
-    def _cleanup_popover(self, popover: Gtk.Popover) -> bool:
-        if popover.get_parent() is not None:
-            popover.unparent()
-        if popover is self._active_popover:
-            self._active_popover = None
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_cancel_batch(self, _btn: Gtk.Button) -> None:
+        if self._batch_cancel is not None:
+            self._batch_cancel.set()
+            self._progress_label.set_text("Annulation…")
+
+    def _on_batch_finished(
+        self,
+        mode: str,
+        sources: list[str],
+        succeeded: list[str],
+        failed: list[tuple[str, str]],
+        dest_dir: str,
+    ) -> bool:
+        self._progress_box.set_visible(False)
+        self._batch_cancel = None
+        if mode == "cut" and succeeded:
+            moved = [s for s in sources if os.path.join(dest_dir, Path(s).name) in succeeded]
+            clipboard.remove_paths(moved)
+        if failed:
+            msg = failed[0][1] if len(failed) == 1 else f"{len(succeeded)} réussi(s), {len(failed)} échec(s)"
+            self._set_status(f"Erreur : {msg}")
+        else:
+            self._set_status(f"{len(succeeded)} élément(s) {'déplacé(s)' if mode == 'cut' else 'copié(s)'} dans {dest_dir}")
+        self._refresh_current_view(select_path=succeeded[-1] if succeeded else None)
         return False
 
-    def _open_terminal(self, directory: str) -> None:
-        ok, err = open_terminal_in(directory)
-        if not ok:
-            self._set_status(err)
-        else:
-            self._set_status(f"Terminal ouvert dans {directory}")
-
     def _paste_into(self, dest_dir: str) -> None:
-        self._set_status("Collage en cours…")
-        paste_clipboard_async(
-            dest_dir,
-            on_success=lambda _res: (self._set_status(f"Collé dans {dest_dir}"), self._refresh_current_view()),
-            on_error=lambda err: self._set_status(f"Erreur : {err}"),
+        if not clipboard.has_items():
+            self._set_status("Le presse-papiers est vide.")
+            return
+        mode = clipboard.mode or "copy"
+        sources = list(clipboard.paths)
+        # Vérifier les conflits en mode cut avant de lancer
+        if mode == "cut":
+            conflicts = [
+                Path(s).name
+                for s in sources
+                if os.path.normpath(os.path.abspath(s)) != os.path.normpath(os.path.abspath(os.path.join(dest_dir, Path(s).name)))
+                and path_lexists(os.path.join(dest_dir, Path(s).name))
+            ]
+            if conflicts:
+                self._prompt_conflict_dialog(conflicts, sources, dest_dir)
+                return
+        self._run_batch_with_progress(mode, sources, dest_dir)
+
+    def _prompt_conflict_dialog(self, conflicts: list[str], sources: list[str], dest_dir: str) -> None:
+        dialog = Gtk.Window(title="Conflit détecté", transient_for=self, modal=True, default_width=400, resizable=False)
+        dialog.add_css_class("mac-window")
+        if self._dark_theme:
+            dialog.add_css_class("dark-theme")
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(18)
+        box.set_margin_bottom(16)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+        preview = ", ".join(conflicts[:3])
+        if len(conflicts) > 3:
+            preview += f" (+{len(conflicts) - 3})"
+        box.append(Gtk.Label(label=f"Ces éléments existent déjà : {preview}.\nAucun fichier ne sera écrasé.", xalign=0, wrap=True))
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        cancel_btn = Gtk.Button(label="Annuler")
+        cancel_btn.connect("clicked", lambda _b: dialog.close())
+        skip_btn = Gtk.Button(label="Ignorer les conflits")
+        skip_btn.connect(
+            "clicked",
+            lambda _b: (
+                dialog.close(),
+                self._run_batch_with_progress(
+                    "cut",
+                    [s for s in sources if Path(s).name not in conflicts],
+                    dest_dir,
+                ),
+            ),
         )
+        btns.append(cancel_btn)
+        btns.append(skip_btn)
+        box.append(btns)
+        dialog.set_child(box)
+        dialog.present()
 
     def _trash_target(self, target_path: str) -> None:
         name = Path(target_path).name
@@ -1139,8 +1320,154 @@ class FinderWindow(Gtk.ApplicationWindow):
             on_error=lambda err: self._set_status(f"Erreur : {err}"),
         )
 
+    def _open_with_dialog(self, item: FileItem) -> None:
+        apps = Gio.AppInfo.get_all_for_type(item.mime_type)
+        if not apps:
+            self._set_status(f"Aucune application trouvée pour {item.mime_type}")
+            return
+
+        dialog = Gtk.Window(title="Ouvrir avec…", transient_for=self, modal=True, default_width=380, default_height=340)
+        dialog.add_css_class("mac-window")
+        if self._dark_theme:
+            dialog.add_css_class("dark-theme")
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root.set_margin_top(14)
+        root.set_margin_bottom(14)
+        root.set_margin_start(14)
+        root.set_margin_end(14)
+        root.append(Gtk.Label(label=f"Choisir une application pour « {item.name} » :", xalign=0, wrap=True))
+
+        scroll = Gtk.ScrolledWindow(vexpand=True)
+        lb = Gtk.ListBox()
+        lb.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        for app_info in apps:
+            row = Gtk.ListBoxRow()
+            row.app_info = app_info  # type: ignore[attr-defined]
+            h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            icon = app_info.get_icon()
+            if icon is not None:
+                img = Gtk.Image.new_from_gicon(icon)
+                img.set_pixel_size(20)
+                h.append(img)
+            h.append(Gtk.Label(label=app_info.get_display_name(), xalign=0))
+            row.set_child(h)
+            lb.append(row)
+        scroll.set_child(lb)
+        root.append(scroll)
+
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        cancel = Gtk.Button(label="Annuler")
+        cancel.connect("clicked", lambda _b: dialog.close())
+        open_btn = Gtk.Button(label="Ouvrir")
+        open_btn.add_css_class("suggested-action")
+
+        def launch_selected(*_a: object) -> None:
+            row = lb.get_selected_row()
+            if row is None:
+                return
+            try:
+                gfile = Gio.File.new_for_path(item.path)
+                row.app_info.launch([gfile], None)  # type: ignore[attr-defined]
+                dialog.close()
+            except Exception as exc:
+                self._set_status(f"Échec d'ouverture : {exc}")
+                dialog.close()
+
+        open_btn.connect("clicked", launch_selected)
+        lb.connect("row-activated", launch_selected)
+        btns.append(cancel)
+        btns.append(open_btn)
+        root.append(btns)
+        dialog.set_child(root)
+        dialog.present()
+
     # ------------------------------------------------------------------
-    # Boîtes de dialogue (Nouveau dossier / Renommer)
+    # Menu contextuel
+    # ------------------------------------------------------------------
+
+    def _show_context_menu(
+        self,
+        anchor: Gtk.Widget,
+        x: float,
+        y: float,
+        item: Optional[FileItem],
+        target_dir: str,
+    ) -> None:
+        if self._active_popover is not None:
+            old = self._active_popover
+            self._active_popover = None
+            old.popdown()
+
+        popover = Gtk.Popover()
+        popover.set_has_arrow(False)
+        popover.set_parent(anchor)
+
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        popover.set_pointing_to(rect)
+
+        menu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        menu_box.add_css_class("context-menu-box")
+
+        def add_item(label: str, cb: Callable[[], None], sensitive: bool = True, destructive: bool = False) -> None:
+            btn = Gtk.Button(label=label)
+            btn.set_halign(Gtk.Align.FILL)
+            lbl = btn.get_child()
+            if isinstance(lbl, Gtk.Label):
+                lbl.set_xalign(0)
+            btn.set_sensitive(sensitive)
+            if destructive:
+                btn.add_css_class("destructive")
+            btn.connect("clicked", lambda _b: (popover.popdown(), cb()))
+            menu_box.append(btn)
+
+        paste_dir = item.path if (item and item.is_dir) else target_dir
+
+        if item is not None:
+            add_item("Ouvrir", lambda: self._activate_path(item.path))
+            if not item.is_dir:
+                add_item("Ouvrir avec…", lambda: self._open_with_dialog(item))
+            add_item("Aperçu rapide (Espace)", lambda: self._open_quicklook(item.path))
+            if item.is_dir:
+                add_item("Ajouter aux favoris", lambda: self._add_favorite(item.path))
+            menu_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        add_item("Ouvrir un terminal ici", lambda: self._open_terminal(paste_dir))
+        add_item("Nouveau dossier…", lambda: self._prompt_new_folder(paste_dir))
+        menu_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+
+        if item is not None:
+            add_item("Copier", self._copy_selection)
+            add_item("Couper", self._cut_selection)
+        add_item("Coller", lambda: self._paste_into(paste_dir), sensitive=clipboard.has_items())
+
+        if item is not None:
+            menu_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+            add_item("Renommer…", lambda: self._prompt_rename(item.path))
+            add_item("Mettre à la corbeille", lambda: self._trash_selection(), destructive=True)
+
+        popover.set_child(menu_box)
+        popover.connect("closed", self._on_popover_closed)
+        self._active_popover = popover
+        popover.popup()
+
+    def _on_popover_closed(self, popover: Gtk.Popover) -> None:
+        GLib.idle_add(self._cleanup_popover, popover)
+
+    def _cleanup_popover(self, popover: Gtk.Popover) -> bool:
+        if popover.get_parent() is not None:
+            popover.unparent()
+        if popover is self._active_popover:
+            self._active_popover = None
+        return False
+
+    def _open_terminal(self, directory: str) -> None:
+        ok, err = open_terminal_in(directory)
+        self._set_status(err if not ok else f"Terminal ouvert dans {directory}")
+
+    # ------------------------------------------------------------------
+    # Dialogues Nouveau dossier / Renommer
     # ------------------------------------------------------------------
 
     def _show_name_dialog(
@@ -1151,13 +1478,7 @@ class FinderWindow(Gtk.ApplicationWindow):
         confirm_label: str,
         on_confirm: Callable[[str], None],
     ) -> None:
-        dialog = Gtk.Window(
-            title=title,
-            transient_for=self,
-            modal=True,
-            default_width=380,
-            resizable=False,
-        )
+        dialog = Gtk.Window(title=title, transient_for=self, modal=True, default_width=380, resizable=False)
         dialog.add_css_class("mac-window")
         if self._dark_theme:
             dialog.add_css_class("dark-theme")
@@ -1167,16 +1488,14 @@ class FinderWindow(Gtk.ApplicationWindow):
         box.set_margin_bottom(16)
         box.set_margin_start(18)
         box.set_margin_end(18)
-
-        lbl = Gtk.Label(label=prompt, xalign=0)
-        box.append(lbl)
+        box.append(Gtk.Label(label=prompt, xalign=0))
 
         entry = Gtk.Entry()
         entry.set_text(initial_value)
         entry.select_region(0, len(Path(initial_value).stem) if "." in initial_value else len(initial_value))
         box.append(entry)
 
-        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
         cancel_btn = Gtk.Button(label="Annuler")
         cancel_btn.connect("clicked", lambda _b: dialog.close())
         ok_btn = Gtk.Button(label=confirm_label)
@@ -1190,11 +1509,9 @@ class FinderWindow(Gtk.ApplicationWindow):
 
         ok_btn.connect("clicked", submit)
         entry.connect("activate", submit)
-
-        btn_box.append(cancel_btn)
-        btn_box.append(ok_btn)
-        box.append(btn_box)
-
+        btns.append(cancel_btn)
+        btns.append(ok_btn)
+        box.append(btns)
         dialog.set_child(box)
         dialog.present()
         entry.grab_focus()
@@ -1208,9 +1525,10 @@ class FinderWindow(Gtk.ApplicationWindow):
             on_confirm=lambda name: create_folder_async(
                 parent_dir,
                 name,
-                on_success=lambda _res: (
+                on_success=lambda res: (
+                    self._undo.push(UndoEntry(kind="mkdir", src="", dst=res or "", label=f"création de {name}")) if res else None,
                     self._set_status(f"Dossier « {name} » créé."),
-                    self._refresh_current_view(),
+                    self._refresh_current_view(select_path=res),
                 ),
                 on_error=lambda err: self._set_status(f"Erreur : {err}"),
             ),
@@ -1226,9 +1544,10 @@ class FinderWindow(Gtk.ApplicationWindow):
             on_confirm=lambda new_name: rename_item_async(
                 src_path,
                 new_name,
-                on_success=lambda _res: (
+                on_success=lambda res: (
+                    self._undo.push(UndoEntry(kind="rename", src=src_path, dst=res or "", label=f"renommage en {new_name}")) if res else None,
                     self._set_status(f"Renommé en « {new_name} »."),
-                    self._refresh_current_view(),
+                    self._refresh_current_view(select_path=res),
                 ),
                 on_error=lambda err: self._set_status(f"Erreur : {err}"),
             ),
