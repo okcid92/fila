@@ -129,7 +129,7 @@ python3 main.py --quit
 | `Entrée` ou `Ctrl+↓`                 | Ouvrir (`Entrée` peut renommer, voir Réglages)               |
 | `←` / `→`                            | Changer de colonne (vue en colonnes)                         |
 | `Ctrl+L` ou `Ctrl+Maj+G`             | Aller au dossier                                             |
-| `Ctrl+K`                             | Se connecter à un serveur                                    |
+| `Ctrl+K`                             | Se connecter à un serveur (aussi dans la barre latérale)                      |
 | `Ctrl+F`                             | Rechercher                                                   |
 | `Ctrl+I`                             | Lire les informations                                        |
 | `Ctrl+D`                             | Dupliquer                                                    |

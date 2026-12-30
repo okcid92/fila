@@ -535,6 +535,8 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         for fav in self._favorites.remote_items:
             self._sidebar_row(places, fav["label"], "network-server-symbolic", fav["path"], lambda u=fav["path"]: self._disconnect_network(u))
         self._sidebar_row(places, "Corbeille", "user-trash-symbolic", normalize_location(trash_store.files_dir()))
+        self._sidebar_action(places, "Google Drive", "kms-cloud-symbolic", "google-drive", "Ouvrir Google Drive")
+        self._sidebar_action(places, "Connexion au serveur…", "network-server-symbolic", "connect-server", "Se connecter à un serveur SSH ou SMB (Ctrl+K)")
 
         tags = self._sidebar_section("Tags")
         for tag, _css in TAGS:
@@ -547,7 +549,7 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         self._sidebar_content.append(label)
         listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         listbox.add_css_class("sidebar-list")
-        listbox.connect("row-activated", lambda _lb, row: self._navigate_to(row.location))
+        listbox.connect("row-activated", lambda _lb, row: self._on_sidebar_row_activated(row))
         self._sidebar_content.append(listbox)
         return listbox
 
@@ -568,6 +570,24 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         elif self._is_local_dir(location):
             attach_drop_target(row, self._handle_drop, lambda: location)
         return row
+
+    @staticmethod
+    def _sidebar_action(listbox: Gtk.ListBox, label: str, icon: str, action: str, tip: str) -> None:
+        """Ligne qui lance une commande au lieu d'ouvrir un emplacement."""
+        box = Gtk.Box(spacing=8)
+        box.append(Gtk.Image(icon_name=icon, pixel_size=16))
+        box.append(Gtk.Label(label=label, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END))
+        row = Gtk.ListBoxRow(child=box, tooltip_text=tip)
+        row.action = action
+        listbox.append(row)
+
+    def _on_sidebar_row_activated(self, row: Gtk.ListBoxRow) -> None:
+        action = getattr(row, "action", None)
+        if action is None:
+            self._navigate_to(row.location)
+        else:
+            self._sync_sidebar()  # la sélection reste sur le dossier affiché
+            self.activate_action(f"win.{action}", None)
 
     def _sync_sidebar(self) -> None:
         current = self._sidebar_rows.get(self._current_dir)
