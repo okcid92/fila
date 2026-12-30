@@ -242,6 +242,17 @@ class IndexedFile:
     lower_name: str
 
 
+def split_hits(hits: list, room: int) -> tuple[list, list]:
+    """Répartit `room` places entre dossiers et fichiers, l'ordre de pertinence étant gardé.
+
+    Les fichiers ont la plus grande moitié ; la place qu'un groupe n'utilise pas va à l'autre.
+    """
+    folders = [hit for hit in hits if hit.is_dir]
+    files = [hit for hit in hits if not hit.is_dir]
+    kept = min(len(folders), max(room // 2, room - len(files)))
+    return folders[:kept], files[: max(0, room - kept)]
+
+
 class FileIndex:
     """Index léger des fichiers locaux (construit en arrière-plan)."""
 

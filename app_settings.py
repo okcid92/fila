@@ -32,6 +32,7 @@ DEFAULTS: dict[str, Any] = {
     "show_preview": False,
     "show_menu_bar": False,
     "return_renames": False,    # Entrée renomme (macOS) au lieu d'ouvrir
+    "web_suggestions": True,    # Spotlight : envoie le texte tapé à Google
     "new_tab_location": "home",  # home | current | recents
 }
 

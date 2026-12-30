@@ -4,7 +4,8 @@ spotlight_window.py — Lanceur rapide flottant inspiré de macOS Spotlight.
 Capacités :
 - Fichiers de tout le PC via l'index sur disque (`file_index.py`) + anti-rebond (90 ms)
 - Classement flou pondéré par la fréquence et la récence d'usage (`UsageStore`)
-- Sections par catégorie : Calculs, Conversions, Commandes, Actions système, Applications, Fichiers
+- Sections par catégorie : Calculs, Conversions, Commandes, Actions système, Applications,
+  Dossiers, Fichiers
 - Applications récentes affichées à l'ouverture (champ vide)
 - Calculatrice sécurisée AST (`calculator.py`)
 - Conversions d'unités exactes (`spotlight_index.convert_units`)
@@ -21,10 +22,10 @@ import configparser
 import os
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import quote_plus
 
 import gi
 
@@ -33,6 +34,7 @@ gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
 from app_icons import app_icon_image
+from app_settings import AppSettings
 from calculator import safe_calculate
 from file_index import index_status, progress_text, search_index
 from file_model import folder_icon_name
@@ -50,12 +52,17 @@ from spotlight_index import (
     match_path_entries,
     parse_path_query,
     relevant_score,
+    split_hits,
 )
+from web_suggest import Suggestion, fetch_suggestions_sync, google_url
 from x11_window import TOP_RATIO, position_window_top_center_x11
 
-MAX_RESULTS = 8
+MAX_RESULTS = 11
+MAX_LOCAL = 7  # applications, dossiers et fichiers ; le reste va au Web
+MAX_SUGGESTIONS = 6
+SUGGEST_DELAY = 0.15  # secondes : évite d'interroger Google à chaque lettre
 FILES_WAIT = 0.015  # secondes
-MAX_APPS = 4  # laisse de la place aux fichiers
+MAX_APPS = 3  # laisse de la place aux dossiers et aux fichiers
 DEBOUNCE_MS = 90
 INDEX_STATUS_MS = 3000
 
@@ -171,6 +178,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         app: Gtk.Application,
         on_open_folder: Optional[Callable[[str], None]] = None,
         on_quit: Optional[Callable[[], None]] = None,
+        settings: Optional[AppSettings] = None,
     ) -> None:
         super().__init__(
             application=app,
@@ -185,6 +193,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
         self._on_open_folder = on_open_folder
         self._on_quit = on_quit
+        self._settings = settings
 
         self._apps: list[DesktopApp] = []
         self._apps_by_path: dict[str, DesktopApp] = {}
@@ -622,7 +631,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             subtitle="Ouvre le navigateur par défaut",
             badge="Google",
             icon_name="web-browser",
-            payload=query,
+            payload=google_url(query),
             token=token,
         )
 
@@ -752,14 +761,21 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             )
 
         # 6. Fichiers, cherchés hors du thread GTK, puis le Web en dernier
-        def show(files: list[SpotlightResult]) -> None:
-            shown = [*results, *files][: MAX_RESULTS - 1]
-            self._render_results([*shown, self._web_result(query, token)])
+        suggestions: list[Suggestion] = []
+
+        def show(hits: list) -> None:
+            groups = split_hits(hits, max(0, MAX_LOCAL - len(results)))
+            if hits and not hits[0].is_dir:  # la section du meilleur résultat passe en premier
+                groups = groups[::-1]
+            files = [self._file_result(hit, token) for group in groups for hit in group]
+            shown = [*results, *files][:MAX_LOCAL]
+            web = [self._web_result(query, token), *(self._suggestion_result(s, token) for s in suggestions[:MAX_SUGGESTIONS])]
+            self._render_results([*shown, *web])
 
         if len(query) < 2:
             show([])
             return
-        found: list[list[SpotlightResult]] = []
+        found: list[list] = []
         done = threading.Event()
         rendered = False
 
@@ -769,11 +785,13 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             return False
 
         def worker() -> None:
-            found.append(self._find_files(query, token) if token == self._search_token else [])
+            found.append(self._find_files(query) if token == self._search_token else [])
             done.set()
             GLib.idle_add(deliver)
 
         threading.Thread(target=worker, daemon=True).start()
+        if calc_value is None and conv_value is None:
+            self._suggest(query, token, lambda new: (suggestions.extend(new), show(found[0]) if found else None))
         # L'index répond d'ordinaire en quelques millisecondes : l'attendre évite un affichage en deux temps
         if done.wait(FILES_WAIT):
             rendered = True
@@ -781,26 +799,64 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         elif results:
             self._render_results(results)
 
-    def _find_files(self, query: str, token: int) -> list[SpotlightResult]:
-        """Fichiers correspondants, les plus utilisés d'abord. Exécuté dans un thread."""
-        hits = search_index(query, limit=60, show_hidden=query.startswith("."))
+    def _suggest(self, query: str, token: int, on_ready: Callable[[list[Suggestion]], object]) -> None:
+        """Demande des suggestions à Google, sauf si le réglage est coupé."""
+        if self._settings is None or not self._settings["web_suggestions"]:
+            return
+
+        def deliver(found: list[Suggestion]) -> bool:
+            if found and token == self._search_token:
+                on_ready(found)
+            return False
+
+        def worker() -> None:
+            time.sleep(SUGGEST_DELAY)
+            if token == self._search_token:
+                GLib.idle_add(deliver, fetch_suggestions_sync(query))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _suggestion_result(suggestion: Suggestion, token: int) -> SpotlightResult:
+        return SpotlightResult(
+            kind="web",
+            category="Web",
+            title=suggestion.text,
+            subtitle="Ouvrir le site" if suggestion.url else "Recherche Google",
+            badge="Site" if suggestion.url else "Google",
+            icon_name="web-browser" if suggestion.url else "system-search-symbolic",
+            payload=suggestion.url or google_url(suggestion.text),
+            token=token,
+        )
+
+    def _find_files(self, query: str) -> list:
+        """Dossiers et fichiers correspondants, les plus utilisés d'abord. Exécuté dans un thread."""
+        limit, hidden = 60, query.startswith(".")
+        hits = search_index(query, limit=limit, show_hidden=hidden)
         if hits is None:  # pas encore d'index sur disque
-            hits = self._file_index.search(query, limit=MAX_RESULTS) if self._file_index.ready else []
+            hits = self._file_index.search(query, limit=limit) if self._file_index.ready else []
+        elif len(hits) >= limit:  # liste tronquée : un genre a pu évincer l'autre
+            for only_dirs in (True, False):
+                if sum(hit.is_dir == only_dirs for hit in hits) < MAX_RESULTS:
+                    known = {hit.path for hit in hits}
+                    more = search_index(query, limit=MAX_RESULTS, show_hidden=hidden, only_dirs=only_dirs) or []
+                    hits += [hit for hit in more if hit.path not in known]
         hits.sort(key=lambda hit: -self._usage.bonus(f"file:{hit.path}"))
-        return [
-            SpotlightResult(
-                kind="file",
-                category="Fichiers",
-                title=display_text(hit.name),
-                subtitle=display_path(hit.path),
-                badge="Dossier" if hit.is_dir else "Fichier",
-                icon_name=folder_icon_name(hit.path) if hit.is_dir else _file_icon(hit.name),
-                payload=hit.path,
-                usage_key=f"file:{hit.path}",
-                token=token,
-            )
-            for hit in hits[:MAX_RESULTS]
-        ]
+        return hits
+
+    @staticmethod
+    def _file_result(hit, token: int) -> SpotlightResult:
+        return SpotlightResult(
+            kind="file",
+            category="Dossiers" if hit.is_dir else "Fichiers",
+            title=display_text(hit.name),
+            subtitle=display_path(hit.path),
+            badge="Dossier" if hit.is_dir else "Fichier",
+            icon_name=folder_icon_name(hit.path) if hit.is_dir else _file_icon(hit.name),
+            payload=hit.path,
+            usage_key=f"file:{hit.path}",
+            token=token,
+        )
 
     def _render_results(self, results: list[SpotlightResult]) -> None:
         # Préserver la sélection courante si l'élément est toujours présent
@@ -1044,7 +1100,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self._open_path(os.path.dirname(res.payload) if open_in_finder and not os.path.isdir(res.payload) else res.payload)
         elif res.kind == "web":
             try:
-                Gio.AppInfo.launch_default_for_uri(f"https://www.google.com/search?q={quote_plus(res.payload)}", None)
+                Gio.AppInfo.launch_default_for_uri(res.payload, None)
                 self.set_visible(False)
             except GLib.Error as exc:
                 self._show_error(f"Impossible d'ouvrir le navigateur : {exc.message}")

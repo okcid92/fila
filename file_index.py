@@ -234,11 +234,13 @@ def search_index(
     show_hidden: bool = False,
     require_complete: bool = False,
     path: Optional[Path] = None,
+    only_dirs: Optional[bool] = None,
 ) -> Optional[list[IndexHit]]:
     """Éléments sous `root` dont le nom contient tous les mots, du plus au moins pertinent.
 
     Renvoie None si l'index ne peut pas répondre : absent, `root` inconnu ou, avec
-    `require_complete`, pas encore entièrement lu. À appeler hors du thread GTK.
+    `require_complete`, pas encore entièrement lu. `only_dirs` limite aux dossiers (True)
+    ou aux fichiers (False). À appeler hors du thread GTK.
     """
     words = [fold(w) for w in query.split()]
     db = _open_reader(path)
@@ -246,13 +248,14 @@ def search_index(
         return None
     with closing(db):
         try:
-            return _search(db, words, root, limit, show_hidden, require_complete) if words else []
+            return _search(db, words, root, limit, show_hidden, require_complete, only_dirs) if words else []
         except sqlite3.Error:
             return None
 
 
 def _search(
     db: sqlite3.Connection, words: list[str], root: str, limit: int, show_hidden: bool, require_complete: bool,
+    only_dirs: Optional[bool] = None,
 ) -> Optional[list[IndexHit]]:
     raw = os.fsencode(root)
     low, high = _under(raw)
@@ -282,6 +285,9 @@ def _search(
         # Seuls comptent les dossiers cachés situés sous `root`
         where.append("d.hidden = ? AND substr(f.key, 1, 1) != '.'")
         args.append(hidden_depth(root))
+    if only_dirs is not None:
+        where.append("f.is_dir = ?")
+        args.append(int(only_dirs))
     text = " ".join(words)
     first = words[0]
     order = """
@@ -297,7 +303,9 @@ def _search(
     for name, folder, is_dir in rows:
         full = os.fsdecode(os.path.join(folder, name))
         if os.path.lexists(full):  # supprimé depuis la dernière vérification
-            hits.append(IndexHit(os.fsdecode(name), full, bool(is_dir)))
+            # L'index note un lien symbolique comme un fichier, même s'il mène à un dossier
+            folder_link = not is_dir and os.path.islink(full) and os.path.isdir(full)
+            hits.append(IndexHit(os.fsdecode(name), full, bool(is_dir) or folder_link))
     return hits
 
 

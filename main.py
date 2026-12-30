@@ -189,6 +189,7 @@ class FilaApp(Gtk.Application):
         if self._spotlight is None:
             self._spotlight = SpotlightWindow(
                 app=self,
+                settings=self._settings,
                 on_open_folder=self._open_folder_in_finder,
                 on_quit=self.quit,
             )

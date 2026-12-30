@@ -16,6 +16,7 @@ from spotlight_index import (
     match_path_entries,
     parse_path_query,
     relevant_score,
+    split_hits,
 )
 
 
@@ -135,3 +136,15 @@ def test_match_path_entries_prefers_exact_then_prefix(tmp_path: Path) -> None:
     entries, _err = list_folder_sync(str(tmp_path), show_hidden=True)
     assert [e.name for e in match_path_entries(entries, "notes")] == ["notes", "notes.txt", ".notes", "mes notes"]
     assert match_path_entries(entries, "zzz") == []
+
+
+def test_split_hits_keeps_room_for_folders_and_files() -> None:
+    from file_index import IndexHit
+
+    folders = [IndexHit(f"d{i}", f"/d{i}", True) for i in range(9)]
+    files = [IndexHit(f"f{i}", f"/f{i}", False) for i in range(9)]
+    assert split_hits(folders + files, 5) == (folders[:2], files[:3])
+    assert split_hits(folders + files[:1], 5) == (folders[:4], files[:1])
+    assert split_hits(files, 5) == ([], files[:5])
+    assert split_hits(folders, 5) == (folders[:5], [])
+    assert split_hits(folders + files, 0) == ([], [])

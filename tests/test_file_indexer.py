@@ -175,3 +175,15 @@ def test_running_service_picks_up_changes_while_idle(home: Path, monkeypatch) ->
         box[0].stopping = True
         thread.join(5)
     assert not thread.is_alive()
+
+
+def test_folders_and_files_are_told_apart(home: Path) -> None:
+    (home / "Documents/genre-dossier").mkdir()
+    (home / "Documents/genre-fichier").write_text("x")
+    (home / "Documents/genre-lien").symlink_to(home / "Documents/genre-dossier")
+    ix = make(home)
+    scan(ix)
+    hits = {h.name: h.is_dir for h in search_index("genre", path=ix.db_path)}
+    assert hits == {"genre-dossier": True, "genre-fichier": False, "genre-lien": True}
+    assert [h.name for h in search_index("genre", path=ix.db_path, only_dirs=True)] == ["genre-dossier"]
+    assert "genre-dossier" not in [h.name for h in search_index("genre", path=ix.db_path, only_dirs=False)]

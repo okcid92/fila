@@ -4,7 +4,7 @@ Application de bureau native **Python 3 / GTK4 / PyGObject** (sans libadwaita) p
 
 1. **Finder** : quatre vues (**icônes**, **liste**, **colonnes**, **galerie**) avec vignettes, **onglets**, **tags de couleur**, recherche récursive, tri et groupement, corbeille (remettre, vider), fenêtre d'informations, compression et extraction, duplication, alias, renommage par lot, annulation (`Ctrl+Z`), glisser-déposer, serveurs, Google Drive et branches Git.
 2. **Quick Look** (coup d'œil) : aperçu asynchrone des **images**, **texte/code** (50 Ko max), **PDF** (`pdftoppm`), **audio/vidéo** (`Gtk.Video`), et fiche métadonnées pour les autres types. Suit la sélection du Finder en direct.
-3. **Spotlight** : lanceur rapide flottant avec **index de tous les fichiers du PC**, anti-rebond, classement flou pondéré par la fréquence d'usage, sections par catégorie, **calculatrice AST sécurisée**, **conversions d'unités**, **applications récentes**, **ouverture par chemin** (`~/Documents/…`, `/etc/…`), **recherche Google**, **actions système avec confirmation**, et **commandes `>` confirmées explicitement**.
+3. **Spotlight** : lanceur rapide flottant avec **index de tous les fichiers du PC**, anti-rebond, classement flou pondéré par la fréquence d'usage, sections par catégorie, **calculatrice AST sécurisée**, **conversions d'unités**, **applications récentes**, **ouverture par chemin** (`~/Documents/…`, `/etc/…`), **recherche Google avec suggestions** (le texte tapé est envoyé à Google ; à couper dans Réglages › Recherche), **actions système avec confirmation**, et **commandes `>` confirmées explicitement**.
 
 ---
 
@@ -30,6 +30,7 @@ kali-macos-suite/
 ├── gio_location.py          # Abstractions Gio.File / URI (local + sftp:// + smb://)
 ├── git_integration.py       # Détection dépôt/branche et bascule via `git switch`
 ├── network_gvfs.py          # Connexion sftp:// / smb:// GVfs + trousseau + clé d'hôte
+├── web_suggest.py           # Suggestions Google de Spotlight
 ├── app_icons.py             # Icônes d'applications converties en images hors de l'interface
 ├── gdrive_rclone.py         # Intégration Google Drive via rclone (OAuth personnel)
 ├── x11_window.py            # Placement de Spotlight en haut de l'écran sous X11 (python3-xlib)

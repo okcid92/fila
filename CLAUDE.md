@@ -76,6 +76,7 @@ A location string is a local path, a remote URI (`sftp://`, `smb://`) or a virtu
 - `file_ops.py` never overwrites: existence checks use `path_lexists` (so broken symlinks count), copies get a unique "(copie)" name, moves fail on collision, and a folder can't be copied or moved into itself. Deleting means moving to the trash; only `trash_store.py` deletes permanently, only direct children of the trash folder, and always after a confirmation. `file_extras.py` follows the same no-overwrite rule, and archive extraction must not write outside its destination.
 - Git branches are changed only with `git switch`, never `--force`; subprocesses take argument lists, never `shell=True`.
 - Spotlight `>` commands and system actions always require explicit confirmation. The calculator evaluates a restricted AST, never `eval`.
+- `web_suggest.py` sends typed text to Google: only when the `web_suggestions` setting is on, and never for paths, folder browsing, `>` commands or calculations.
 - Unknown SSH host keys are never accepted automatically; passwords go only to the system keyring; no OAuth client ID or secret belongs in the repo.
 
 ### Theming
