@@ -403,7 +403,7 @@ class FinderWindow(Gtk.ApplicationWindow):
             lrow.add_controller(rclick)
 
             self._sidebar_list.append(lrow)
-            self._sidebar_rows[os.path.abspath(path)] = lrow
+            self._sidebar_rows[normalize_location(path)] = lrow
 
     def _show_favorite_menu(self, anchor: Gtk.Widget, x: float, y: float, path: str) -> None:
         popover = Gtk.Popover()
