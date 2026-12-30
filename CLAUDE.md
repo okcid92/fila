@@ -93,6 +93,10 @@ GNOME does not let a background app read the Wayland clipboard, but mirrors it t
 
 `~/.config/fila/` holds `settings.json`, `favorites.json` (sidebar; entries have `kind` `local` or `remote`), `tags.json` (paths known to have tags; the file attribute is authoritative) and `spotlight_usage.json` (ranking). `AppSettings`, `FavoritesStore`, `TagIndex` and `UsageStore` accept a `path` argument; use it in tests to avoid touching the real files.
 
+### Spotlight extensions
+
+Typing `>` lists the extensions of `spotlight_extensions.py`; `> text` also offers to run `text` as a command. `_enter_extension()` puts Spotlight in a mode rendered by `_render_extension()`, like folder browsing. A unit category is one entry in `CATEGORIES` (`units.py`): its extension is generated.
+
 ### Spotlight placement (X11 and Wayland)
 
 GTK4 can't position windows, so `x11_window.py` finds the Spotlight window by its title and moves it with python3-xlib, on the monitor containing the pointer. Changing the window title breaks this. Without python3-xlib, placement is left to the window manager. On Wayland no client can move itself, so `_position_near_top()` makes the window taller with a transparent area below the bar: once the compositor centers it, the bar sits at `TOP_RATIO`. Clicks in that area close Spotlight.

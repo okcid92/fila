@@ -127,9 +127,14 @@ def format_amount(value: float) -> str:
     return text.replace(",", "\u202f").replace(".", ",")
 
 
-def convert_money_sync(query: MoneyQuery, path: Optional[Path] = None) -> Optional[tuple[str, str]]:
+def currency_code(text: str) -> Optional[str]:
+    """Code ISO d'une devise écrite en clair : « $ », « francs CFA », « eur »…"""
+    return _ALIASES.get(_plain(text))
+
+
+def convert_money_sync(query: MoneyQuery, path: Optional[Path] = None, rates: Optional[dict] = None) -> Optional[tuple[str, str]]:
     """(« 61 587 XOF », « Taux du … »), ou None sans taux disponible."""
-    data = load_rates_sync(path)
+    data = rates or load_rates_sync(path)
     try:
         value = query.amount / float(data["rates"][query.source]) * float(data["rates"][query.target])
         day = datetime.fromtimestamp(data["updated"]).strftime("%d/%m/%Y")

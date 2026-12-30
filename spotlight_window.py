@@ -10,7 +10,8 @@ Capacités :
 - Calculatrice sécurisée AST (`calculator.py`)
 - Conversions d'unités exactes (`spotlight_index.convert_units`)
 - Actions système avec confirmation explicite
-- Commandes `>` exécutées uniquement après validation explicite
+- Extensions listées avec `>` (`spotlight_extensions.py`), dont un convertisseur par catégorie
+- Commandes `> …` exécutées uniquement après validation explicite
 - Résultats périmés jamais exécutables (jeton de génération)
 - Sélection conservée lorsque les résultats de fichiers arrivent
 - Aucune erreur avalée en silence
@@ -37,17 +38,17 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 from app_icons import app_icon_image
 from app_settings import AppSettings
 from calculator import safe_calculate
-from clipboard_history import ClipboardHistory, one_line, parse_clipboard_query
+from clipboard_history import ClipboardHistory, one_line
 from file_index import index_status, progress_text, search_index
 from file_model import folder_icon_name
 from file_ops import open_with_default_app, run_command_in_terminal
 from finder_dialogs import MacDialog, push_button
 from quicklook import QuickLookWindow
+from spotlight_extensions import UNITS, Extension, find_categories, find_extensions, get_extension
 from spotlight_index import (
     FileIndex,
     FolderEntry,
     UsageStore,
-    convert_units,
     display_path,
     display_text,
     fuzzy_score,
@@ -57,7 +58,8 @@ from spotlight_index import (
     relevant_score,
     split_hits,
 )
-from web_answers import MoneyQuery, convert_money_sync, define_sync, parse_definition, parse_money, word_url
+from units import MONEY, category, convert, convert_units, find_unit, format_number, matching_units, split_measure
+from web_answers import MoneyQuery, convert_money_sync, currency_code, define_sync, load_rates_sync, parse_definition, parse_money, word_url
 from web_suggest import Suggestion, fetch_suggestions_sync, google_url
 from x11_window import TOP_RATIO, position_window_top_center_x11
 
@@ -233,6 +235,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._browse_error = ""
         self._browse_token = 0
         self._browse_origin_query = ""
+        # Extension ouverte (« > »), et texte à rétablir en la quittant
+        self._extension: Optional[Extension] = None
+        self._ext_origin = ""
         # Dernier dossier listé pour un chemin saisi : (dossier, cachés) -> (éléments, erreur)
         self._path_key: Optional[tuple[str, bool]] = None
         self._path_listing: Optional[tuple[list[FolderEntry], str]] = None  # None : en cours
@@ -284,7 +289,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         back_btn.add_css_class("flat")
         back_btn.set_tooltip_text("Remonter (← ou Retour arrière)")
         back_btn.set_focus_on_click(False)
-        back_btn.connect("clicked", lambda _b: self._browse_up())
+        back_btn.connect("clicked", lambda _b: self._go_up())
         self._browse_bar.append(back_btn)
         self._browse_bar.append(self._browse_lbl)
         self._browse_bar.set_visible(False)
@@ -342,7 +347,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         return False
 
     def _sync_index_bar(self) -> None:
-        self._index_bar.set_visible(bool(self._index_label.get_text() and self._entry.get_text().strip()))
+        self._index_bar.set_visible(bool(
+            self._index_label.get_text() and self._extension is None and self._entry.get_text().strip(" >")
+        ))
 
     def _load_apps_bg(self) -> None:
         apps = _scan_desktop_apps()
@@ -384,6 +391,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._confirm_open = False
         self._clear_error()
         self._reset_browse()
+        self._reset_extension()
         self._path_key = None
         self._entry.set_text("")
         self._show_recent_apps()
@@ -424,7 +432,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self._on_quit()
             return True
         if keyval == Gdk.KEY_Escape:
-            if self._browse_path is not None:
+            if self._extension is not None:
+                self._leave_extension()
+            elif self._browse_path is not None:
                 self._exit_browse()
             else:
                 self.set_visible(False)
@@ -454,10 +464,10 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         # ← ou Backspace (champ vide) : remonter d'un niveau
         if (
             keyval in (Gdk.KEY_Left, Gdk.KEY_BackSpace)
-            and self._browse_path is not None
+            and (self._browse_path is not None or self._extension is not None)
             and not self._entry.get_text()
         ):
-            self._browse_up()
+            self._go_up()
             return True
         return False
 
@@ -538,8 +548,12 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         token = self._new_search()
         query = entry.get_text().strip()
 
-        # Filtre de dossier, chemin, champ vide et commandes sont instantanés
-        if self._browse_path is not None or not query or query.startswith(">") or parse_path_query(query):
+        # Filtre de dossier, chemin, champ vide et commandes sont instantanés ; les extensions
+        # qui interrogent Internet attendent la fin de la frappe
+        online = self._extension is not None and self._extension.key in ("dico", "web") and query
+        if (self._extension is not None and not online) or self._browse_path is not None or not query or query.startswith(">") or (
+            self._extension is None and parse_path_query(query)
+        ):
             self._search_now(query, token)
             return
 
@@ -554,6 +568,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         return self._search_token
 
     def _search_now(self, query: str, token: int) -> None:
+        if self._extension is not None:
+            self._render_extension(query, token)
+            return
         path_query = parse_path_query(query)
         if self._browse_path is not None and not query.startswith(("/", "~")):
             self._render_browse(query, token)
@@ -580,7 +597,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._debounce_id = 0
         if token != self._search_token:
             return False
-        self._run_search(query, token)
+        self._search_now(query, token)
         return False
 
     def _render_browse(self, query: str, token: int) -> None:
@@ -741,19 +758,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         # 1. Commande shell (nécessite confirmation explicite)
         if query.startswith(">"):
             cmd = query[1:].strip()
+            results = [self._extension_result(e, token) for e in find_extensions(cmd)]
             if cmd:
-                results.append(
-                    SpotlightResult(
-                        kind="cmd",
-                        category="Commandes",
-                        title=f"Exécuter : {cmd}",
-                        subtitle="Confirmation demandée avant lancement dans le terminal",
-                        badge="Commande",
-                        icon_name="utilities-terminal-symbolic",
-                        payload=cmd,
-                        token=token,
-                    )
-                )
+                results.append(self._command_result(cmd, token))
             self._render_results(results)
             return
 
@@ -789,32 +796,15 @@ class SpotlightWindow(Gtk.ApplicationWindow):
                 )
             )
 
-        # Presse-papiers, devises et définitions : réponse seule, rien n'est envoyé à Google
-        copies = parse_clipboard_query(query)
-        if copies is not None and self._clipboard is not None and self._settings is not None:
-            self._render_results(self._clipboard_results(copies, token))
-            return
+        # Devises et définitions : réponse seule, rien n'est envoyé à Google
         money, word = parse_money(query), parse_definition(query)
         if money is not None or word is not None:
             self._answer(query, token, money, word)
             return
 
-        # 4. Actions système (confirmation explicite)
-        for label, desc, icon_name, cmd in _SYSTEM_ACTIONS:
-            score = fuzzy_score(query, label)
-            if score >= 250:
-                results.append(
-                    SpotlightResult(
-                        kind="system",
-                        category="Actions système",
-                        title=label,
-                        subtitle=desc,
-                        badge="Système",
-                        icon_name=icon_name,
-                        payload="|".join(cmd),
-                        token=token,
-                    )
-                )
+        # 4. Extensions, puis actions système (confirmation explicite)
+        results += [self._extension_result(e, token) for e in find_extensions(query, min_length=4)[:2]]
+        results += [r for r in self._system_results(token) if fuzzy_score(query, r.title) >= 250]
 
         # 5. Applications classées par pertinence floue + fréquence d'usage
         scored_apps: list[tuple[int, DesktopApp]] = []
@@ -879,6 +869,158 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             show(found[0])
         elif results:
             self._render_results(results)
+
+    # -- Extensions (« > ») ---------------------------------------------------
+
+    @staticmethod
+    def _extension_result(extension: Extension, token: int, category_name: str = "Extensions", badge: str = "Extension") -> SpotlightResult:
+        return SpotlightResult(kind="ext", category=category_name, title=extension.label, subtitle=extension.description,
+                               badge=badge, icon_name=extension.icon, payload=extension.key, token=token)
+
+    @staticmethod
+    def _command_result(cmd: str, token: int) -> SpotlightResult:
+        return SpotlightResult(kind="cmd", category="Commandes", title=f"Exécuter : {cmd}",
+                               subtitle="Confirmation demandée avant lancement dans le terminal", badge="Commande",
+                               icon_name="utilities-terminal-symbolic", payload=cmd, token=token)
+
+    @staticmethod
+    def _system_results(token: int) -> list[SpotlightResult]:
+        return [
+            SpotlightResult(kind="system", category="Actions système", title=label, subtitle=desc, badge="Système",
+                            icon_name=icon_name, payload="|".join(cmd), token=token)
+            for label, desc, icon_name, cmd in _SYSTEM_ACTIONS
+        ]
+
+    def _enter_extension(self, key: str, text: str = "") -> None:
+        if self._extension is None:
+            self._ext_origin = self._entry.get_text()
+        self._reset_browse()
+        self._extension = extension = get_extension(key)
+        parent = f"{get_extension(UNITS).label}  ›  " if key.startswith(f"{UNITS}:") else ""
+        self._browse_lbl.set_text(f"{parent}{extension.label}")
+        self._browse_bar.set_visible(True)
+        self._entry.set_placeholder_text(extension.placeholder)
+        self._set_query(text)
+
+    def _set_query(self, text: str) -> None:
+        self._entry.set_text(text)
+        self._entry.grab_focus()
+        self._entry.set_position(-1)
+        self._sync_index_bar()
+        self._search_now(text.strip(), self._new_search())
+
+    def _reset_extension(self) -> None:
+        self._extension = None
+        self._browse_bar.set_visible(False)
+        self._entry.set_placeholder_text("Recherche Spotlight")
+
+    def _leave_extension(self) -> None:
+        """Revient au convertisseur depuis une catégorie, sinon à la recherche de départ."""
+        if self._extension is not None and self._extension.key.startswith(f"{UNITS}:"):
+            self._enter_extension(UNITS)
+            return
+        self._reset_extension()
+        self._clear_error()
+        self._set_query(self._ext_origin)
+
+    def _go_up(self) -> None:
+        if self._extension is not None:
+            self._leave_extension()
+        else:
+            self._browse_up()
+
+    def _render_extension(self, query: str, token: int) -> None:
+        self._results_query = query
+        extension = self._extension
+        key, label = extension.key, extension.label
+        hint = [self._info(label, extension.placeholder, extension.description, token)]
+        if key == "presse":
+            results = self._clipboard_results(query, token)
+        elif key == UNITS:
+            results = [self._extension_result(e, token, "Que convertir ?", "Choisir") for e in find_categories(query)]
+            results = results or [self._info(label, "Aucune catégorie de ce nom", "Effacez le texte pour voir la liste", token)]
+        elif key.startswith(f"{UNITS}:"):
+            self._render_units(key.partition(":")[2], query, token)
+            return
+        elif key == "systeme":
+            results = [r for r in self._system_results(token) if not query or fuzzy_score(query, r.title) > 0]
+        elif not query:
+            results = hint
+        elif key == "calcul":
+            value = safe_calculate(query)
+            results = hint if value is None else [self._copy_result("calc", label, value, f"{query}  •  Entrée pour copier", token)]
+        elif key == "terminal":
+            results = [self._command_result(query, token)]
+        elif key == "dico":
+            self._answer(query, token, None, query)
+            return
+        else:
+            results = [self._web_result(query, token)]
+            self._suggest(query, token, lambda found: self._render_results(
+                [self._web_result(query, token), *(self._suggestion_result(s, token) for s in found[: MAX_RESULTS - 1])]))
+        self._render_results(results)
+
+    @staticmethod
+    def _copy_result(kind: str, category_name: str, text: str, subtitle: str, token: int) -> SpotlightResult:
+        return SpotlightResult(kind=kind, category=category_name, title=f"= {text}" if kind == "calc" else text, subtitle=subtitle,
+                               badge="Copier", icon_name="accessories-calculator-symbolic", payload=text, token=token)
+
+    def _render_units(self, key: str, query: str, token: int) -> None:
+        """Convertisseur : choix de l'unité de départ, puis la valeur dans toutes les autres."""
+        group = category(key)
+        measure = split_measure(query)
+        value, unit_text, target_text = measure or (1.0, query, "")
+        if key == MONEY:
+            code = currency_code(unit_text)
+            source = code and next((u for u in group.units if currency_code(u.symbol) == code), None)
+        else:
+            code, source = None, find_unit(group.units, unit_text)
+        if measure is None or not (source or code):
+            # Pas encore d'unité complète : proposer celles qui correspondent
+            results = [
+                SpotlightResult(kind="unit", category=f"{group.label} — unité de départ", title=f"{unit.name} ({unit.symbol})",
+                                subtitle=f"Convertir {format_number(value)} {unit.symbol}", badge="Choisir", icon_name=group.icon,
+                                payload=f"{format_number(value)} {unit.symbol}", token=token)
+                for unit in matching_units(group.units, unit_text)
+            ]
+            self._render_results(results or [self._info(group.label, "Unité inconnue", f"Exemple : {group.example}", token)])
+            return
+
+        targets = [u for u in group.units if u != source]
+        if target_text:
+            exact = find_unit(group.units, target_text)
+            targets = [exact] if exact is not None else matching_units(tuple(targets), target_text)
+        heading = f"{format_number(value)} {source.symbol if source else code} ="
+        if key != MONEY:
+            results = [
+                self._copy_result("unit-value", heading, f"{format_number(convert(value, source, unit))} {unit.symbol}", unit.name, token)
+                for unit in targets
+            ]
+            self._render_results(results or [self._info(group.label, "Unité inconnue", f"Exemple : {group.example}", token)])
+            return
+
+        wanted = [(currency_code(u.symbol), u.name) for u in targets]
+        other = currency_code(target_text) if target_text else None
+        if other is not None:  # devise précise, même absente de la liste
+            wanted = [(other, next((u.name for u in group.units if currency_code(u.symbol) == other), other))]
+        self._render_results([self._info(group.label, "Recherche des taux…", heading, token)])
+
+        def work() -> list[SpotlightResult]:
+            results = []
+            rates = load_rates_sync()
+            for target, name in wanted:
+                answer = convert_money_sync(MoneyQuery(value, code, target), rates=rates) if rates else None
+                if answer is None:
+                    return [self._info(group.label, "Taux de change indisponible", "Vérifiez la connexion à Internet", token)]
+                results.append(self._copy_result("unit-value", heading, answer[0], f"{name}  •  {answer[1]}", token))
+            return results or [self._info(group.label, "Devise inconnue", f"Exemple : {group.example}", token)]
+
+        def deliver(results: list[SpotlightResult]) -> bool:
+            if token == self._search_token:
+                self._render_results(results)
+            return False
+
+        threading.Thread(target=lambda: GLib.idle_add(deliver, work()), daemon=True).start()
 
     @staticmethod
     def _info(category: str, title: str, subtitle: str, token: int) -> SpotlightResult:
@@ -1138,6 +1280,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         if idx is None or idx >= len(self._current_results):
             return False
         res = self._current_results[idx]
+        if res.kind in ("ext", "unit"):
+            self._run_result(res)
+            return True
         if res.kind == "path":
             return self._complete_path(res)
         if res.kind != "file" or res.payload == self._browse_path or not os.path.isdir(res.payload):
@@ -1219,7 +1364,15 @@ class SpotlightWindow(Gtk.ApplicationWindow):
             self._clipboard.clear()
             self._search_now(self._entry.get_text().strip(), self._new_search())
             return
-        if res.kind in ("calc", "conv", "copy"):
+        if res.kind == "ext":
+            self._enter_extension(res.payload)
+            return
+        if res.kind == "unit":
+            self._set_query(res.payload)
+            # La valeur reste sélectionnée : taper un autre nombre la remplace
+            self._entry.select_region(0, res.payload.rfind(" "))
+            return
+        if res.kind in ("calc", "conv", "copy", "unit-value"):
             display = Gdk.Display.get_default()
             if display is not None:
                 display.get_clipboard().set(res.payload)

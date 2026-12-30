@@ -8,7 +8,6 @@ from pathlib import Path
 from spotlight_index import (
     FileIndex,
     UsageStore,
-    convert_units,
     display_path,
     display_text,
     fuzzy_score,
@@ -66,9 +65,11 @@ def test_file_index_ignores_hidden_and_ranks(tmp_path: Path) -> None:
 
 
 def test_convert_units() -> None:
-    assert convert_units("2 go en mo") == "2048 mo"
-    assert convert_units("100 c in f") == "212 f"
-    assert convert_units("32 f en c") == "0 c"
+    from units import convert_units
+
+    assert convert_units("2 go en mo") == "2048 Mo"
+    assert convert_units("100 c in f") == "212 °F"
+    assert convert_units("32 f en c") == "0 °C"
     assert convert_units("1 km en m") == "1000 m"
     assert convert_units("2 h in min") == "120 min"
     assert convert_units("10 km en kg") is None

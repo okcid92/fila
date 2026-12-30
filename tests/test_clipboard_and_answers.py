@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 import web_answers
-from clipboard_history import MAX_CHARS, MAX_ENTRIES, ClipboardHistory, one_line, parse_clipboard_query
+from clipboard_history import MAX_CHARS, MAX_ENTRIES, ClipboardHistory, one_line
 from web_answers import MoneyQuery, convert_money_sync, format_amount, parse_definition, parse_money, parse_senses, word_url
 
 
@@ -22,11 +22,7 @@ def test_clipboard_keeps_recent_unique_texts() -> None:
     assert history.search() == []
 
 
-def test_clipboard_query() -> None:
-    assert parse_clipboard_query("presse") == parse_clipboard_query("Presse-papiers") == ""
-    assert parse_clipboard_query("presse-papiers bon jour") == "bon jour"
-    assert parse_clipboard_query("press") is None
-    assert parse_clipboard_query("presse agrumes") is None
+def test_one_line() -> None:
     assert one_line("a\n  b\tc") == "a b c"
     assert len(one_line("mot " * 100)) == 120
 

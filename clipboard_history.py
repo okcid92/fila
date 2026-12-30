@@ -19,20 +19,6 @@ MAX_ENTRIES = 40
 MAX_CHARS = 100_000
 SECRET_TARGETS = {"x-kde-passwordManagerHint", "application/x-nspasteboard-concealed-type"}
 
-_KEYWORDS = ("presse-papiers", "presse papiers", "clipboard")
-_MIN_KEYWORD = 6  # « presse », « clipbo »
-
-
-def parse_clipboard_query(query: str) -> Optional[str]:
-    """Filtre demandé après « presse-papiers », ou None si la recherche parle d'autre chose."""
-    text = query.strip().lower()
-    for word in _KEYWORDS:
-        if text == word or text.startswith(word + " "):
-            return text[len(word):].strip()
-        if len(text) >= _MIN_KEYWORD and word.startswith(text):
-            return ""
-    return None
-
 
 class ClipboardHistory:
     """Textes copiés, du plus récent au plus ancien, sans doublon."""
