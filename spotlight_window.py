@@ -2,7 +2,7 @@
 spotlight_window.py — Lanceur rapide flottant inspiré de macOS Spotlight.
 
 Capacités :
-- Index de fichiers locaux en arrière-plan (`FileIndex`) + anti-rebond (90 ms)
+- Fichiers de tout le PC via l'index sur disque (`file_index.py`) + anti-rebond (90 ms)
 - Classement flou pondéré par la fréquence et la récence d'usage (`UsageStore`)
 - Sections par catégorie : Calculs, Conversions, Commandes, Actions système, Applications, Fichiers
 - Applications récentes affichées à l'ouverture (champ vide)
@@ -33,6 +33,7 @@ gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
 from calculator import safe_calculate
+from file_index import index_status, search_index
 from file_model import folder_icon_name
 from file_ops import open_with_default_app, run_command_in_terminal
 from finder_dialogs import MacDialog, push_button
@@ -52,6 +53,7 @@ from spotlight_index import (
 from x11_window import TOP_RATIO, position_window_top_center_x11
 
 MAX_RESULTS = 8
+FILES_WAIT = 0.015  # secondes
 MAX_APPS = 4  # laisse de la place aux fichiers
 DEBOUNCE_MS = 90
 
@@ -205,7 +207,8 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
         # Indexation initiale en arrière-plan (apps + fichiers locaux)
         threading.Thread(target=self._load_apps_bg, daemon=True).start()
-        self._file_index.rebuild_async()
+        if index_status() is None:  # sans le service d'indexation : petit index en mémoire
+            self._file_index.rebuild_async()
 
     def _build_ui(self) -> None:
         shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
@@ -706,28 +709,56 @@ class SpotlightWindow(Gtk.ApplicationWindow):
                 )
             )
 
-        # 6. Fichiers depuis l'index en mémoire (instantané, non bloquant)
-        remaining = max(0, MAX_RESULTS - len(results))
-        if len(query) >= 2 and remaining > 0 and self._file_index.ready:
-            for fitem in self._file_index.search(query, limit=remaining, usage=self._usage):
-                results.append(
-                    SpotlightResult(
-                        kind="file",
-                        category="Fichiers",
-                        title=display_text(fitem.name),
-                        subtitle=display_path(fitem.path),
-                        badge="Dossier" if fitem.is_dir else "Fichier",
-                        icon_name=folder_icon_name(fitem.path) if fitem.is_dir else _file_icon(fitem.name),
-                        payload=fitem.path,
-                        usage_key=f"file:{fitem.path}",
-                        token=token,
-                    )
-                )
+        # 6. Fichiers, cherchés hors du thread GTK, puis le Web en dernier
+        def show(files: list[SpotlightResult]) -> None:
+            shown = [*results, *files][: MAX_RESULTS - 1]
+            self._render_results([*shown, self._web_result(query, token)])
 
-        # 7. Recherche sur le Web, toujours proposée en dernier
-        results = results[: MAX_RESULTS - 1]
-        results.append(self._web_result(query, token))
-        self._render_results(results)
+        if len(query) < 2:
+            show([])
+            return
+        found: list[list[SpotlightResult]] = []
+        done = threading.Event()
+        rendered = False
+
+        def deliver() -> bool:
+            if not rendered and token == self._search_token:
+                show(found[0])
+            return False
+
+        def worker() -> None:
+            found.append(self._find_files(query, token) if token == self._search_token else [])
+            done.set()
+            GLib.idle_add(deliver)
+
+        threading.Thread(target=worker, daemon=True).start()
+        # L'index répond d'ordinaire en quelques millisecondes : l'attendre évite un affichage en deux temps
+        if done.wait(FILES_WAIT):
+            rendered = True
+            show(found[0])
+        elif results:
+            self._render_results(results)
+
+    def _find_files(self, query: str, token: int) -> list[SpotlightResult]:
+        """Fichiers correspondants, les plus utilisés d'abord. Exécuté dans un thread."""
+        hits = search_index(query, limit=60, show_hidden=query.startswith("."))
+        if hits is None:  # pas encore d'index sur disque
+            hits = self._file_index.search(query, limit=MAX_RESULTS) if self._file_index.ready else []
+        hits.sort(key=lambda hit: -self._usage.bonus(f"file:{hit.path}"))
+        return [
+            SpotlightResult(
+                kind="file",
+                category="Fichiers",
+                title=display_text(hit.name),
+                subtitle=display_path(hit.path),
+                badge="Dossier" if hit.is_dir else "Fichier",
+                icon_name=folder_icon_name(hit.path) if hit.is_dir else _file_icon(hit.name),
+                payload=hit.path,
+                usage_key=f"file:{hit.path}",
+                token=token,
+            )
+            for hit in hits[:MAX_RESULTS]
+        ]
 
     def _render_results(self, results: list[SpotlightResult]) -> None:
         # Préserver la sélection courante si l'élément est toujours présent

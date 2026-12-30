@@ -2,7 +2,18 @@
 # Installe Fila pour l'utilisateur courant, sans sudo.
 #   ./install.sh               application, icône et lanceur
 #   ./install.sh --raccourcis  et raccourcis GNOME : Alt+Espace (Spotlight), Super+E (Finder)
+#   ./install.sh --par-defaut  et gestionnaire de fichiers par défaut
 set -euo pipefail
+
+SHORTCUTS=0
+DEFAULT=0
+for arg in "$@"; do
+    case "$arg" in
+        --raccourcis) SHORTCUTS=1 ;;
+        --par-defaut) DEFAULT=1 ;;
+        *) echo "Option inconnue : $arg" >&2; exit 2 ;;
+    esac
+done
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -24,9 +35,33 @@ sed "s|^Exec=fila|Exec=$BIN|" "$SRC/fila.desktop" > "$DESKTOP"
 chmod 644 "$DESKTOP"
 rm -f "$DATA/applications/kali-macos-suite.desktop"  # lanceur de l'ancien nom
 update-desktop-database "$DATA/applications" 2>/dev/null || true
+# Un ancien cache d'icônes masquerait la nouvelle icône
+if [ -f "$DATA/icons/hicolor/icon-theme.cache" ]; then
+    gtk-update-icon-cache -f -t -q "$DATA/icons/hicolor" 2>/dev/null || touch "$DATA/icons/hicolor"
+fi
+# Service d'indexation, relancé à chaque ouverture de session
+UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+install -d "$UNITS"
+sed "s|/usr/share/fila/|$APP/|" "$SRC/fila-indexer.service" > "$UNITS/fila-indexer.service"
+if systemctl --user daemon-reload 2>/dev/null; then
+    systemctl --user enable -q fila-indexer.service
+    systemctl --user restart fila-indexer.service
+    echo "Indexation lancée (état : python3 $APP/file_indexer.py --status)"
+fi
 echo "Fila est installé : $BIN"
 
-if [ "${1:-}" = "--raccourcis" ]; then
+if [ "$DEFAULT" = 1 ]; then
+    gio mime inode/directory org.kali.Fila.desktop >/dev/null
+    # « Afficher dans le dossier » des autres applications
+    install -d "$DATA/dbus-1/services"
+    printf '[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=%s --service\n' "$BIN" \
+        > "$DATA/dbus-1/services/org.freedesktop.FileManager1.service"
+    gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
+        -m org.freedesktop.DBus.ReloadConfig >/dev/null 2>&1 || true
+    echo "Fila est le gestionnaire de fichiers par défaut"
+fi
+
+if [ "$SHORTCUTS" = 1 ]; then
     python3 - "$BIN" <<'PY'
 import sys
 from gi.repository import Gio

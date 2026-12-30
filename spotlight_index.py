@@ -13,6 +13,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 from urllib.parse import unquote
@@ -72,6 +73,12 @@ def fuzzy_score(query: str, text: str) -> int:
     return max(1, score - min(len(t) - len(q), 80))
 
 
+@lru_cache(maxsize=4096)
+def _initials(text: str) -> str:
+    """Première lettre de chaque mot (gardé en mémoire : relu à chaque frappe)."""
+    return "".join(word[0] for word in re.split(r"[\s\-_./]+", text) if word)
+
+
 def relevant_score(query: str, text: str) -> int:
     """`fuzzy_score`, ramené à 0 quand les lettres ne sont qu'éparpillées dans le texte.
 
@@ -82,10 +89,9 @@ def relevant_score(query: str, text: str) -> int:
     if not q:
         return 0
     if q not in t:
-        initials = "".join(word[0] for word in re.split(r"[\s\-_./]+", t) if word)
         # Lettres presque contiguës : au plus une lettre oubliée entre deux
         close = len(q) >= 4 and re.search(".?".join(map(re.escape, q)), t) is not None
-        if not close and not (len(q) >= 2 and q in initials):
+        if not close and not (len(q) >= 2 and q in _initials(t)):
             return 0
     return fuzzy_score(q, t)
 

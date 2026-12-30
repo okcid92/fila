@@ -18,7 +18,7 @@ python3 -m pytest tests/test_file_ops.py::test_split_filename_stem_suffix
 python3 -m compileall -q -x '\.git' .        # the only code check CI runs
 
 bash packaging/build-deb.sh 1.0.0            # -> dist/fila_1.0.0_all.deb
-./install.sh [--raccourcis]                  # user install in ~/.local (a copy), optional GNOME shortcuts
+./install.sh [--raccourcis] [--par-defaut]   # user install in ~/.local (a copy), optional GNOME shortcuts
 ```
 
 - No linter or formatter is configured.
@@ -28,7 +28,7 @@ bash packaging/build-deb.sh 1.0.0            # -> dist/fila_1.0.0_all.deb
 ## Release and packaging
 
 - **Every push to `main` publishes a GitHub release** (`v1.0.<run_number>`) containing the `.deb`. CI does not run pytest, so run it before pushing.
-- `build-deb.sh` ships only root-level `*.py` files, `style.css` and `icons/**/*.svg`. Modules in a subdirectory or other asset files need a change to that script.
+- `build-deb.sh` ships only root-level `*.py` files, `style.css`, `icons/**/*.svg`, `fila.desktop` and `fila-indexer.service`. Modules in a subdirectory or other asset files need a change to that script.
 - System dependencies are listed in three places: `setup.sh`, the `Depends`/`Recommends` fields in `build-deb.sh`, and the README. Only Python, PyGObject and GTK4 are hard dependencies; everything else (send2trash, poppler, ffmpeg, git, gvfs, rclone, python3-xlib) is optional and the code must degrade gracefully without it.
 - CI runs `fila --help` without a display, which is why `main()` handles `--help` before starting GTK.
 
@@ -36,7 +36,7 @@ bash packaging/build-deb.sh 1.0.0            # -> dist/fila_1.0.0_all.deb
 
 The app is called Fila (formerly Kali macOS Suite; the repo directory keeps the old name). `APP_ID`, the installed `.desktop` file and the icon must share the name `org.kali.Fila`, or GNOME shows a generic icon. `app_paths.py` defines the config and data folders and migrates the old config folder.
 
-When an instance is running, `main.py` forwards the command line before importing GTK (`forward_to_running()`), which keeps global shortcuts fast: keep heavy imports below that block. GNOME gives shortcut commands no activation token, so `_raise_finder()` remaps the window on Wayland to get focus.
+When an instance is running, `main.py` forwards the command line before importing GTK (`forward_to_running()`), which keeps global shortcuts fast: keep heavy imports below that block. Files and URIs passed by other apps (`fila %U`, or D-Bus `org.freedesktop.FileManager1`) go through `resolve_target()` and `FilaApp._open_targets()`, which opens tabs instead of replacing the current one; the D-Bus name is only owned when Fila is the default file manager. GNOME gives shortcut commands no activation token, so `_raise_finder()` remaps the window on Wayland to get focus.
 
 `FilaApp` (`main.py`) owns at most one `FinderWindow` and one `SpotlightWindow` and connects them through constructor callbacks; the two windows never import each other. Closing the Finder quits the app unless it is resident (`--resident` or `--spotlight`).
 
@@ -56,6 +56,10 @@ Every Finder command is a `win.*` action. The accelerators in `finder_menus.py` 
 Blocking work is written as a testable `*_sync` function plus an `*_async` wrapper that runs it in a daemon thread and returns to GTK through `GLib.idle_add`. Never touch widgets from a worker thread. Directory listing uses Gio async calls with a `Gio.Cancellable` instead of threads.
 
 Late results are discarded using generation tokens: `_load_token` (Finder and Quick Look), `_search_token` (Spotlight). Any new async load must capture the token and compare it in its callback. Spotlight results also carry their token, and `_run_result` refuses to execute a stale one.
+
+### File index
+
+`file_indexer.py` is a separate process (systemd user service, no GTK) and the only writer of `~/.local/share/fila/index.db`; the app only reads it through `search_index()`, always from a worker thread. `search_index()` returns `None` when the index can't answer (missing, unknown root, or incomplete with `require_complete`), and callers must then fall back. Every unit of work in the indexer must call `Pacer.step()`: it is what keeps the PC cool. Directories have a `stage` (user folders, home, hidden, system) that sets the scan order, and unread ones (`scanned = 0`) form the persistent queue. Only stages 1-2 get inotify watches (a quarter of the system limit at most); the periodic `sweep()` compares directory mtimes for the rest. Bump `SCHEMA_VERSION` when changing the schema: the index is then rebuilt.
 
 ### Finder navigation
 

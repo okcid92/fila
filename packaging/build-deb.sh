@@ -27,6 +27,12 @@ install -m 644 "$SRC/fila.desktop" "$PKG/usr/share/applications/org.kali.Fila.de
 install -D -m 644 "$SRC/icons/hicolor/scalable/apps/org.kali.Fila.svg" \
     "$PKG/usr/share/icons/hicolor/scalable/apps/org.kali.Fila.svg"
 
+# Service d'indexation, actif pour chaque utilisateur dès l'ouverture de session
+UNITS="$PKG/usr/lib/systemd/user"
+install -D -m 644 "$SRC/fila-indexer.service" "$UNITS/fila-indexer.service"
+install -d "$UNITS/default.target.wants"
+ln -s ../fila-indexer.service "$UNITS/default.target.wants/fila-indexer.service"
+
 cat > "$PKG/DEBIAN/control" <<CTL
 Package: $NAME
 Version: $VERSION

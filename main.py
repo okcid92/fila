@@ -56,6 +56,7 @@ if str(APP_DIR) not in sys.path:
 import theme
 from app_paths import migrate_config
 from app_settings import AppSettings
+from file_manager_service import FileManagerService, group_targets, resolve_target
 from finder_window import FinderWindow
 from spotlight_window import SpotlightWindow
 
@@ -93,7 +94,27 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Rester en arrière-plan même après la fermeture du Finder",
     )
+    parser.add_argument(
+        "--service",
+        action="store_true",
+        help=argparse.SUPPRESS,  # lancé par D-Bus pour répondre à org.freedesktop.FileManager1
+    )
+    parser.add_argument(
+        "emplacements",
+        nargs="*",
+        help="Dossiers ou fichiers (chemins ou URI) à montrer dans le Finder",
+    )
     return parser.parse_args(argv)
+
+
+def _warn(command_line: Gio.ApplicationCommandLine, text: str) -> None:
+    """Écrit sur l'erreur standard du terminal appelant, y compris celui d'une autre instance."""
+    # PyGObject n'expose pas toujours printerr() ; printerr_literal() date de GLib 2.80
+    write = getattr(command_line, "printerr_literal", None)
+    if write is not None:
+        write(text)
+    else:
+        sys.stderr.write(text)
 
 
 class FilaApp(Gtk.Application):
@@ -111,6 +132,7 @@ class FilaApp(Gtk.Application):
         self._applying_theme = False
         self._resident = False
         self._holding = False
+        self._file_manager = FileManagerService(self._on_file_manager_call)
 
     def do_startup(self) -> None:
         Gtk.Application.do_startup(self)
@@ -120,6 +142,11 @@ class FilaApp(Gtk.Application):
         quit_action.connect("activate", lambda _a, _p: self.quit())
         self.add_action(quit_action)
         self.set_accels_for_action("app.quit", ["<Control>q"])
+
+        # « Afficher dans le dossier » : seulement si Fila est le gestionnaire par défaut
+        default = Gio.AppInfo.get_default_for_type("inode/directory", False)
+        if default is not None and default.get_id() == f"{APP_ID}.desktop":
+            self._file_manager.start()
 
         gtk_settings = Gtk.Settings.get_default()
         if gtk_settings is not None:
@@ -190,6 +217,23 @@ class FilaApp(Gtk.Application):
         finder._navigate_to(path)
         finder.present()
 
+    def _open_targets(self, targets: list[tuple[str, list[str]]]) -> None:
+        """Montre chaque emplacement dans le Finder, un onglet par dossier."""
+        for folder, selection in group_targets(targets):
+            finder = self._finder or self._ensure_finder(initial_path=folder)
+            finder.open_location(folder, selection)
+        if self._finder is not None:
+            self._raise_finder(self._finder)
+
+    def _on_file_manager_call(self, method: str, uris: list[str]) -> None:
+        files = [Gio.File.new_for_uri(uri) for uri in uris]
+        found = [resolve_target(f, reveal=method != "ShowFolders") for f in files]
+        self._open_targets([t for t in found if t is not None])
+        if method == "ShowItemProperties" and self._finder is not None:
+            for target in found[:8]:
+                for path in target[1] if target else []:
+                    self._finder._show_info_for(path)
+
     @staticmethod
     def _raise_finder(finder: FinderWindow) -> None:
         """Amène le Finder au premier plan, même depuis un raccourci clavier global.
@@ -226,13 +270,31 @@ class FilaApp(Gtk.Application):
             self._resident = True
             self._set_holding(True)
 
+        if args.service:
+            # Laisser le temps à l'appel D-Bus d'arriver, puis s'arrêter si rien ne s'ouvre
+            self._file_manager.start()
+            self.hold()
+            GLib.timeout_add_seconds(10, lambda: (self.release(), False)[1])
+            return 0
+
+        if args.emplacements:
+            targets = []
+            for arg in args.emplacements:
+                target = resolve_target(command_line.create_file_for_arg(arg))
+                if target is None:
+                    _warn(command_line, f"Avertissement : élément introuvable : {arg}\n")
+                else:
+                    targets.append(target)
+            self._open_targets(targets or [(os.path.expanduser("~"), [])])
+            return 0
+
         initial_path: Optional[str] = None
         if args.path:
             candidate = os.path.expanduser(args.path)
             if os.path.isdir(candidate):
                 initial_path = candidate
             else:
-                command_line.printerr(f"Avertissement : dossier introuvable : {args.path}\n")
+                _warn(command_line, f"Avertissement : dossier introuvable : {args.path}\n")
 
         if args.spotlight:
             # En mode spotlight seul, rester résident tant que l'utilisateur ne lance pas --quit

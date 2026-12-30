@@ -31,6 +31,7 @@ import file_extras
 import finder_views
 import trash_store
 from app_settings import AppSettings
+from file_index import search_index
 from file_model import (
     KIND_ORDER,
     DirectoryMonitor,
@@ -632,6 +633,14 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         self._tabs.append(Tab(location, self._view_mode, [location]))
         self._show_tab(len(self._tabs) - 1)
 
+    def open_location(self, location: str, select: Optional[list[str]] = None) -> None:
+        """Affiche un emplacement demandé par une autre application, sans perdre l'onglet courant."""
+        location = normalize_location(location)
+        if location != self._current_dir:
+            self._new_tab(location)
+        if select:
+            self._navigate_to(location, push_history=False, select=select)
+
     def _close_tab(self, index: Optional[int] = None) -> None:
         index = self._tab_index if index is None else index
         if len(self._tabs) == 1:
@@ -961,7 +970,14 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         if self._search_scope == "folder" and is_virtual_location(location):
             return [p for p in paths if query.lower() in os.path.basename(p).lower()]
         root = {"folder": location, "home": str(Path.home()), "root": "/"}[self._search_scope]
-        return file_extras.search_sync(root, query, hidden, SEARCH_LIMIT, cancel.is_cancelled)
+        # Dossier pas encore indexé en entier : le lire sur le disque. Pour tout le PC, ce serait
+        # trop long : on montre plutôt ce que l'index connaît déjà.
+        hits = search_index(query, root, SEARCH_LIMIT, hidden, require_complete=self._search_scope == "folder")
+        if hits is None:
+            return file_extras.search_sync(root, query, hidden, SEARCH_LIMIT, cancel.is_cancelled)
+        # L'index peut avoir du retard sur un dossier non surveillé : relire au moins celui affiché
+        fresh = file_extras.search_sync(root, query, hidden, SEARCH_LIMIT, cancel.is_cancelled, recursive=False)
+        return list(dict.fromkeys([*fresh, *(hit.path for hit in hits)]))[:SEARCH_LIMIT]
 
     # -- Colonnes ----------------------------------------------------------
 

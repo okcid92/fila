@@ -13,6 +13,7 @@ import stat
 import tarfile
 import tempfile
 import threading
+import time
 import zipfile
 from pathlib import Path
 from typing import Callable, Optional
@@ -243,6 +244,7 @@ def search_sync(
     show_hidden: bool = False,
     limit: int = 500,
     cancelled: Callable[[], bool] = lambda: False,
+    recursive: bool = True,
 ) -> list[str]:
     """Chemins dont le nom contient tous les mots de la requête, du plus proche au plus profond."""
     words = query.lower().split()
@@ -253,6 +255,7 @@ def search_sync(
         for folder in queue:
             if cancelled():
                 return found
+            time.sleep(0)  # laisser la main à l'interface, qui partage l'interpréteur
             try:
                 with os.scandir(folder) as it:
                     entries = sorted(it, key=lambda e: e.name.lower())
@@ -271,5 +274,5 @@ def search_sync(
                         next_queue.append(entry.path)
                 except OSError:
                     pass
-        queue = next_queue
+        queue = next_queue if recursive else []
     return found

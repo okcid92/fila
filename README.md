@@ -4,7 +4,7 @@ Application de bureau native **Python 3 / GTK4 / PyGObject** (sans libadwaita) p
 
 1. **Finder** : quatre vues (**icônes**, **liste**, **colonnes**, **galerie**) avec vignettes, **onglets**, **tags de couleur**, recherche récursive, tri et groupement, corbeille (remettre, vider), fenêtre d'informations, compression et extraction, duplication, alias, renommage par lot, annulation (`Ctrl+Z`), glisser-déposer, serveurs, Google Drive et branches Git.
 2. **Quick Look** (coup d'œil) : aperçu asynchrone des **images**, **texte/code** (50 Ko max), **PDF** (`pdftoppm`), **audio/vidéo** (`Gtk.Video`), et fiche métadonnées pour les autres types. Suit la sélection du Finder en direct.
-3. **Spotlight** : lanceur rapide flottant avec **index de fichiers en arrière-plan**, anti-rebond, classement flou pondéré par la fréquence d'usage, sections par catégorie, **calculatrice AST sécurisée**, **conversions d'unités**, **applications récentes**, **ouverture par chemin** (`~/Documents/…`, `/etc/…`), **recherche Google**, **actions système avec confirmation**, et **commandes `>` confirmées explicitement**.
+3. **Spotlight** : lanceur rapide flottant avec **index de tous les fichiers du PC**, anti-rebond, classement flou pondéré par la fréquence d'usage, sections par catégorie, **calculatrice AST sécurisée**, **conversions d'unités**, **applications récentes**, **ouverture par chemin** (`~/Documents/…`, `/etc/…`), **recherche Google**, **actions système avec confirmation**, et **commandes `>` confirmées explicitement**.
 
 ---
 
@@ -34,13 +34,17 @@ kali-macos-suite/
 ├── x11_window.py            # Placement de Spotlight en haut de l'écran sous X11 (python3-xlib)
 ├── quicklook.py             # Aperçu rapide asynchrone (image, texte, PDF, média)
 ├── spotlight_window.py      # Interface Spotlight (catégories, confirmations, erreurs)
-├── spotlight_index.py       # Index fichiers, fuzzy_score, UsageStore, convert_units
+├── file_index.py            # Index sur disque des noms de fichiers (SQLite, trigrammes)
+├── file_indexer.py          # Service d'indexation en arrière-plan
+├── fila-indexer.service     # Unité systemd utilisateur du service
+├── spotlight_index.py       # Classement, fuzzy_score, UsageStore, convert_units
 ├── calculator.py            # Calculatrice AST sécurisée (virgule FR, round int, bornes)
 ├── style.css                # Feuille de style (couleurs nommées, définies par theme.py)
 ├── packaging/build-deb.sh   # Constructeur de paquet Debian (.deb)
 ├── .github/workflows/release.yml # Release automatique GitHub Actions
 ├── fila.desktop             # Lanceur (installé sous le nom org.kali.Fila.desktop)
 ├── install.sh               # Installation pour l'utilisateur, sans sudo
+├── file_manager_service.py  # Ouverture depuis les autres applications (FileManager1)
 ├── app_paths.py             # Dossiers de réglages et de données
 ├── setup.sh                 # Installation des dépendances + lanceur utilisateur
 ├── requirements.txt         # Dépendances Python
@@ -74,6 +78,14 @@ Paquets Debian/Kali installés par `setup.sh` :
 ```bash
 ./install.sh               # application, icône et lanceur dans ~/.local
 ./install.sh --raccourcis  # et les raccourcis GNOME
+./install.sh --par-defaut  # et Fila comme gestionnaire de fichiers par défaut
+```
+
+`--par-defaut` fait ouvrir les dossiers dans Fila, y compris « Afficher dans le dossier » des navigateurs. Pour revenir à Nautilus :
+
+```bash
+gio mime inode/directory org.gnome.Nautilus.desktop
+rm ~/.local/share/dbus-1/services/org.freedesktop.FileManager1.service
 ```
 
 C'est une copie : relancez `./install.sh` après avoir modifié le code.
@@ -167,6 +179,21 @@ gsettings reset org.gnome.desktop.wm.keybindings activate-window-menu
 - **Keep-above** : GTK4 ne fournit plus `set_keep_above()` en API portable ; le raccourci global appelle `present()` pour ramener Spotlight au premier plan.
 
 ---
+
+## Indexation des fichiers
+
+Un service démarre à l'ouverture de session et enregistre les **noms** de tous les fichiers (pas leur contenu) dans `~/.local/share/fila/index.db`. Spotlight et la recherche du Finder l'interrogent en quelques millisecondes.
+
+- **Ordre** : Documents, Bureau, Téléchargements, Images, Musique et Vidéos, puis le reste du dossier personnel, les fichiers cachés, le système et les disques branchés. Le travail reprend où il s'était arrêté.
+- **Discrétion** : priorité la plus basse, petites tranches séparées de pauses, ralenti sur batterie, si le PC est occupé ou si le processeur dépasse 70 °C.
+- **Mises à jour** : en quelques secondes pour les dossiers non cachés du dossier personnel, dans la limite de 16 384 dossiers surveillés ; pour le reste, vérification toutes les 30 minutes (2 heures sur batterie).
+- **Non indexés** : le contenu de `node_modules`, `.git`, `.cache`, `__pycache__` et des environnements Python, `/tmp`, les serveurs et Google Drive.
+
+```bash
+python3 ~/.local/lib/fila/file_indexer.py --status     # état (aussi dans les Réglages)
+systemctl --user stop fila-indexer                     # arrêter jusqu'à la prochaine session
+systemctl --user disable --now fila-indexer            # désactiver
+```
 
 ## Limites du Finder
 

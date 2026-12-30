@@ -21,7 +21,8 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 from app_settings import AppSettings
 from file_extras import access_of, compute_batch_names, folder_size_sync, mode_with_access
 from file_model import FileItem, kind_label
-from file_ops import format_mtime, format_size, split_filename_stem_suffix
+from file_index import status_text
+from file_ops import format_mtime, format_size, run_async, split_filename_stem_suffix
 from file_tags import TAG_CSS, TAGS
 from finder_views import ThumbImage
 from theme import ACCENTS
@@ -370,6 +371,11 @@ class SettingsWindow(MacDialog):
             switch = Gtk.Switch(active=settings[key], valign=Gtk.Align.CENTER)
             switch.connect("notify::active", lambda s, _p, k=key: settings.set(k, s.get_active()))
             self._row(general, label, switch)
+
+        self.body.append(_section("Recherche"))
+        state = Gtk.Label(label="…")
+        self._row(self._group(), "Index des fichiers", state)
+        run_async(status_text, state.set_text)
 
     def _group(self) -> Gtk.Box:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
