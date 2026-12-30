@@ -291,6 +291,9 @@ list.spotlight-results > row:selected { background: @accent; color: #fff; }
 .spotlight-result-sub { font-size: 11.500px; color: @fg_dim; }
 .spotlight-badge { font-size: 11.500px; color: @fg_dim; }
 list.spotlight-results > row:selected .spotlight-result-sub, list.spotlight-results > row:selected .spotlight-badge { color: rgba(255,255,255,0.85); }
+.commit-sha { font-family: monospace; font-size: 11px; color: @fg_dim; background: @fill; border-radius: 5px; padding: 2px 6px; }
+.commit-files { font-size: 12px; }
+textview.commit-diff, textview.commit-diff > text { background: @bg_content; color: @fg; font-family: monospace; font-size: 12px; }
 .disk-list { background: transparent; color: @fg; }
 .disk-list > row { padding: 6px 12px; min-height: 26px; }
 .disk-list > row:selected { background: @fill_strong; color: @fg; }

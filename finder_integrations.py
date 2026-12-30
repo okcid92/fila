@@ -13,7 +13,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import GLib, Gtk, Pango
 
-from finder_dialogs import DriveGuideWindow, MacDialog, ask_name, show_message
+from finder_dialogs import DriveGuideWindow, MacDialog, ask_name, push_button, show_message
 from gdrive_rclone import (
     RcloneStatus,
     get_mountpoint,
@@ -23,7 +23,8 @@ from gdrive_rclone import (
     unmount_remote_async,
 )
 from gio_location import is_remote_location, is_virtual_location, normalize_location
-from git_integration import GitStatus, get_git_status_async, switch_branch_async
+from git_history_window import GitHistoryWindow
+from git_integration import GitStatus, get_git_status_async, pull_async, switch_branch_async
 from network_gvfs import mount_network_uri_async, normalize_network_uri, unmount_uri_async
 
 
@@ -70,6 +71,27 @@ class IntegrationsMixin:
         shell.set_margin_bottom(6)
         shell.set_margin_start(6)
         shell.set_margin_end(6)
+
+        def _pull() -> None:
+            popover.popdown()
+            self._pull_git(status.repo_root)
+
+        pull_btn = push_button("Pull en cours…" if self._git_pulling else "Récupérer les changements (git pull)", _pull)
+        pull_btn.set_sensitive(bool(status.upstream) and not self._git_pulling)
+        shell.append(pull_btn)
+        source = Gtk.Label(
+            label=f"Depuis {status.upstream}" if status.upstream else "Cette branche ne suit aucune branche distante",
+            xalign=0,
+            ellipsize=Pango.EllipsizeMode.MIDDLE,
+        )
+        source.add_css_class("dim-label")
+        shell.append(source)
+
+        def _history() -> None:
+            popover.popdown()
+            GitHistoryWindow(self, status.repo_root, status.branch).present()
+
+        shell.append(push_button("Commits récents…", _history))
 
         title = Gtk.Label(label="Changer de branche (git switch)", xalign=0)
         title.add_css_class("sidebar-section-title")
@@ -192,6 +214,24 @@ class IntegrationsMixin:
                 self._refresh_current_view()
 
         switch_branch_async(repo_root, branch, on_done)
+
+    def _pull_git(self, repo_root: str) -> None:
+        if self._git_pulling:
+            return
+        self._git_pulling = True
+        self._set_status("Récupération des changements (git pull)…")
+
+        def on_done(ok: bool, msg: str) -> None:
+            self._git_pulling = False
+            self._refresh_git_status(self._current_dir)
+            if ok:
+                self._set_status(msg)
+                self._refresh_current_view()
+            else:
+                self._set_status("Échec de git pull")
+                show_message(self, "Git — Échec du pull", msg)
+
+        pull_async(repo_root, on_done)
 
     def _prompt_network_connect(self) -> None:
         ask_name(

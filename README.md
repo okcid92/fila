@@ -28,7 +28,8 @@ kali-macos-suite/
 ├── icons/                   # Dossiers et icônes de barre d'outils de l'application
 ├── file_ops.py              # Opérations fichiers sécurisées (anti-récursion, lexists, lots)
 ├── gio_location.py          # Abstractions Gio.File / URI (local + sftp:// + smb://)
-├── git_integration.py       # Détection dépôt/branche et bascule via `git switch`
+├── git_integration.py       # Détection dépôt/branche et bascule via `git switch`, `git pull --ff-only`
+├── git_history_window.py    # Fenêtre « Commits récents » (liste et détail d'un commit)
 ├── network_gvfs.py          # Connexion sftp:// / smb:// GVfs + trousseau + clé d'hôte
 ├── spotlight_extensions.py  # Extensions de Spotlight (touche >)
 ├── units.py                 # Conversions d'unités par catégorie
@@ -73,7 +74,7 @@ Paquets Debian/Kali installés par `setup.sh` :
 - `python3`, `python3-gi`, `gir1.2-gtk-4.0`, `python3-send2trash`
 - `poppler-utils` (optionnel, pour l'aperçu PDF dans Quick Look)
 - `python3-pytest` (pour lancer la suite de tests)
-- `git` (bouton branche + bascule `git switch` dans la barre d'état)
+- `git` (bouton branche + bascule `git switch`, `git pull` et commits récents dans la barre d'état)
 - `gvfs-backends`, `gvfs-fuse` (montages `sftp://` / `smb://` et accès shell)
 - `rclone`, `fuse3` (montage Google Drive avec client ID OAuth personnel)
 - `ffmpeg` (optionnel, non installé par le script : vignettes des vidéos)

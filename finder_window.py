@@ -470,7 +470,8 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         self._status_bar = Gtk.CenterBox()
         self._status_bar.add_css_class("status-bar")
         self._git_status = GitStatus(is_repo=False)
-        self._git_btn = Gtk.Button(tooltip_text="Changer de branche Git", visible=False, valign=Gtk.Align.CENTER)
+        self._git_pulling = False
+        self._git_btn = Gtk.Button(tooltip_text="Git : récupérer les changements, commits récents, changer de branche", visible=False, valign=Gtk.Align.CENTER)
         self._git_btn.add_css_class("git-branch-btn")
         self._git_btn.connect("clicked", self._on_git_btn_clicked)
         self._status_bar.set_start_widget(self._git_btn)
