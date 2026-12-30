@@ -97,6 +97,11 @@ class FinderWindow(Gtk.ApplicationWindow):
         self._active_cancellables: list[Gio.Cancellable] = []
         self._dir_load_token = 0
         self._monitor: Optional[DirectoryMonitor] = None
+        # True pendant _rebuild_miller_from_path : bloque le push d'historique
+        # depuis _on_miller_item_selected (sélections programmatiques).
+        self._rebuilding_miller: bool = False
+        # Guard contre les doubles activations (race Entrée + double-clic).
+        self._activating: bool = False
 
         # Favoris persistés & pile d'annulation
         self._favorites = FavoritesStore()
@@ -942,6 +947,7 @@ class FinderWindow(Gtk.ApplicationWindow):
         self._dir_load_token += 1
         token = self._dir_load_token
         self._clear_miller_columns_from(0)
+        self._rebuilding_miller = True
 
         if is_remote_location(target_dir):
             chain = [crumb_target for _, crumb_target in split_breadcrumbs(target_dir)]
@@ -967,6 +973,9 @@ class FinderWindow(Gtk.ApplicationWindow):
             highlight = chain[idx + 1] if idx + 1 < len(chain) else None
             self._append_miller_column(col_path, highlight_path=highlight, token=token)
 
+        # Toutes les colonnes sont enregistrées : on peut laisser passer
+        # les sélections utilisateur de nouveau.
+        self._rebuilding_miller = False
         self._scroll_miller_right()
 
     def _append_miller_column(
@@ -1021,6 +1030,12 @@ class FinderWindow(Gtk.ApplicationWindow):
 
     def _on_miller_item_selected(self, col_index: int, item: Optional[FileItem]) -> None:
         if item is None:
+            return
+        # Sélection programmatique (reconstruction de colonnes) : ne pas
+        # polluer l'historique ni déclencher de chargement supplémentaire.
+        if self._rebuilding_miller:
+            self._selected_items = [item]
+            self._selected_path = item.path
             return
         self._selected_items = [item]
         self._selected_path = item.path
@@ -1109,7 +1124,19 @@ class FinderWindow(Gtk.ApplicationWindow):
     # ------------------------------------------------------------------
 
     def _on_item_activated(self, item: FileItem) -> None:
-        self._activate_path(item.path)
+        if self._activating:
+            return
+        self._activating = True
+        try:
+            self._activate_path(item.path)
+        finally:
+            # Réarme après le prochain tour de boucle GTK pour éviter
+            # qu'un double-clic rapide déclenche deux ouvertures.
+            GLib.timeout_add(300, self._reset_activating)
+
+    def _reset_activating(self) -> bool:
+        self._activating = False
+        return False
 
     def _activate_path(self, path: str) -> None:
         if os.path.isdir(path):
@@ -1310,13 +1337,16 @@ class FinderWindow(Gtk.ApplicationWindow):
 
     def _trash_target(self, target_path: str) -> None:
         name = Path(target_path).name
+
+        def on_trashed(_res: Optional[str]) -> None:
+            self._selected_path = None
+            self._selected_items = []
+            self._set_status(f"« {name} » déplacé vers la corbeille.")
+            self._refresh_current_view()
+
         trash_item_async(
             target_path,
-            on_success=lambda _res: (
-                self._set_status(f"« {name} » déplacé vers la corbeille."),
-                setattr(self, "_selected_path", None),
-                self._refresh_current_view(),
-            ),
+            on_success=on_trashed,
             on_error=lambda err: self._set_status(f"Erreur : {err}"),
         )
 
