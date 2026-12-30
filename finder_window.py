@@ -45,7 +45,16 @@ from file_ops import (
     trash_item_async,
 )
 from finder_views import FileListView, MetadataPreviewPanel, MillerColumn
-from gdrive_rclone import list_drive_remotes_async, lsjson_remote_async, setup_instructions
+from gdrive_rclone import (
+    RcloneStatus,
+    get_mountpoint,
+    is_mounted,
+    list_drive_remotes_async,
+    lsjson_remote_async,
+    mount_remote_async,
+    setup_instructions,
+    unmount_remote_async,
+)
 from gio_location import is_remote_location, normalize_location, parent_location, split_breadcrumbs
 from git_integration import GitStatus, get_git_status_async, switch_branch_async
 from network_gvfs import mount_network_uri_async, normalize_network_uri, unmount_uri_async
@@ -987,74 +996,114 @@ class FinderWindow(Gtk.ApplicationWindow):
     def _open_google_drive(self) -> None:
         self._set_status("Vérification de rclone / Google Drive…")
 
-        def on_remotes(status: object) -> None:
-            from gdrive_rclone import RcloneStatus
-
-            assert isinstance(status, RcloneStatus)
-            if not status.installed or status.offline or not status.remotes:
-                msg = status.error or setup_instructions()
-                self._show_info_dialog("Google Drive (rclone)", msg)
-                self._set_status(status.error or "Aucun remote Google Drive configuré.")
+        def on_remotes(status: RcloneStatus) -> None:
+            if not status.installed:
+                self._show_info_dialog("Google Drive (rclone)", status.error or setup_instructions())
+                self._set_status(status.error or "rclone non installé.")
                 return
-            self._show_gdrive_browser(status.remotes[0], "")
+            if not status.remotes:
+                self._show_info_dialog("Google Drive (rclone)", setup_instructions())
+                self._set_status("Aucun remote Google Drive configuré.")
+                return
+            if status.offline:
+                self._set_status(f"Hors-ligne : {status.error}")
+                return
+            # Plusieurs remotes : proposer un choix simple
+            if len(status.remotes) == 1:
+                self._mount_gdrive_remote(status.remotes[0])
+            else:
+                self._show_gdrive_remote_picker(status.remotes)
 
         list_drive_remotes_async(on_remotes)
 
-    def _show_gdrive_browser(self, remote: str, subpath: str) -> None:
+    def _show_gdrive_remote_picker(self, remotes: list[str]) -> None:
         dialog = Gtk.Window(
-            title=f"Google Drive — {remote}:{subpath}",
+            title="Choisir un remote Google Drive",
             transient_for=self,
-            modal=False,
-            default_width=540,
-            default_height=420,
+            modal=True,
+            default_width=340,
+            resizable=False,
         )
         dialog.add_css_class("mac-window")
         if self._dark_theme:
             dialog.add_css_class("dark-theme")
-
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        root.set_margin_top(12)
-        root.set_margin_bottom(12)
-        root.set_margin_start(12)
-        root.set_margin_end(12)
-
-        status_lbl = Gtk.Label(label="Chargement…", xalign=0)
-        status_lbl.add_css_class("meta-dim")
-        root.append(status_lbl)
-
-        scroll = Gtk.ScrolledWindow(vexpand=True)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_margin_top(14)
+        box.set_margin_bottom(14)
+        box.set_margin_start(14)
+        box.set_margin_end(14)
+        box.append(Gtk.Label(label="Sélectionnez un remote :", xalign=0))
         lb = Gtk.ListBox()
-        scroll.set_child(lb)
-        root.append(scroll)
+        lb.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        for r in remotes:
+            row = Gtk.ListBoxRow()
+            h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            h.append(Gtk.Image.new_from_icon_name("folder-remote-symbolic"))
+            h.append(Gtk.Label(label=r, xalign=0))
+            row.set_child(h)
+            row._remote = r  # type: ignore[attr-defined]
+            lb.append(row)
+        box.append(lb)
+        btn = Gtk.Button(label="Monter")
+        btn.add_css_class("suggested-action")
 
-        def on_items(items: list[dict], offline: bool, err: str) -> None:
-            if err:
-                status_lbl.set_text(err)
-                status_lbl.add_css_class("permission-error-label")
+        def _mount(_: object) -> None:
+            sel = lb.get_selected_row()
+            if sel is None:
                 return
-            status_lbl.set_text(f"{len(items)} élément(s) dans {remote}:{subpath}")
-            for it in items:
-                row = Gtk.ListBoxRow()
-                h = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-                is_dir = bool(it.get("IsDir"))
-                h.append(Gtk.Image.new_from_icon_name("folder-symbolic" if is_dir else "text-x-generic-symbolic"))
-                h.append(Gtk.Label(label=str(it.get("Name", "")), xalign=0, hexpand=True))
-                row.set_child(h)
-                row.drive_item = it  # type: ignore[attr-defined]
-                lb.append(row)
+            dialog.close()
+            self._mount_gdrive_remote(sel._remote)  # type: ignore[attr-defined]
 
-        lb.connect(
-            "row-activated",
-            lambda _lb, row: (
-                dialog.close(),
-                self._show_gdrive_browser(remote, f"{subpath}/{row.drive_item['Name']}".strip("/")),
-            )
-            if row.drive_item.get("IsDir")
-            else None,
-        )
-        lsjson_remote_async(remote, subpath, on_items)
-        dialog.set_child(root)
+        btn.connect("clicked", _mount)
+        lb.connect("row-activated", _mount)
+        box.append(btn)
+        dialog.set_child(box)
         dialog.present()
+
+    def _mount_gdrive_remote(self, remote: str) -> None:
+        if is_mounted(remote):
+            mp = get_mountpoint(remote)
+            self._add_gdrive_to_sidebar(remote, mp)
+            self._navigate_to(mp, push_history=True)
+            return
+        self._set_status(f"Montage de Google Drive ({remote})…")
+
+        def on_mounted(mp: str) -> None:
+            self._add_gdrive_to_sidebar(remote, mp)
+            self._navigate_to(mp, push_history=True)
+            self._set_status(f"Google Drive ({remote}) monté sur {mp}")
+
+        def on_error(msg: str) -> None:
+            self._set_status(f"Erreur Drive : {msg}")
+            self._show_info_dialog("Google Drive — Erreur de montage", msg)
+
+        mount_remote_async(remote, on_mounted, on_error)
+
+    def _add_gdrive_to_sidebar(self, remote: str, mountpoint: str) -> None:
+        """Ajoute le mountpoint Drive dans les favoris locaux (s'il n'y est pas déjà)."""
+        label = f"Drive : {remote}"
+        from pathlib import Path as _Path
+        abs_mp = str(_Path(mountpoint).resolve())
+        if self._favorites.add(abs_mp, label):
+            self._rebuild_sidebar()
+
+    def _eject_gdrive_remote(self, remote: str) -> None:
+        self._set_status(f"Démontage de Google Drive ({remote})…")
+        mp = get_mountpoint(remote)
+
+        def on_ok() -> None:
+            # Retirer le mountpoint des favoris locaux
+            self._favorites.remove(mp)
+            self._rebuild_sidebar()
+            self._set_status(f"Google Drive ({remote}) démonté.")
+            if self._current_dir == mp:
+                self._navigate_to(str(Path.home()), push_history=True)
+
+        unmount_remote_async(
+            remote,
+            on_success=on_ok,
+            on_error=lambda msg: self._set_status(f"Erreur démontage Drive : {msg}"),
+        )
 
     def _show_info_dialog(self, title: str, message: str) -> None:
         dialog = Gtk.Window(title=title, transient_for=self, modal=True, default_width=460, resizable=False)
