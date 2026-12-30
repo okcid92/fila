@@ -315,14 +315,30 @@ def index_status(path: Optional[Path] = None) -> Optional[tuple[int, int, int]]:
             return None
 
 
+_STAGE_NAMES = {1: "vos documents", 2: "le dossier personnel", 3: "les fichiers cachés", 4: "le système et les disques"}
+
+
+def _thousands(number: int) -> str:
+    return f"{number:,}".replace(",", "\u202f")
+
+
+def progress_text(status: Optional[tuple[int, int, int]]) -> str:
+    """Phrase affichée pendant l'indexation, vide quand elle est terminée."""
+    if status is None:
+        return "Indexation en cours : les fichiers apparaîtront bientôt"
+    count, todo, stage = status
+    if not todo:
+        return ""
+    return f"Indexation en cours ({_STAGE_NAMES.get(stage, 'fichiers')}) — {_thousands(count)} éléments déjà trouvables"
+
+
 def status_text(path: Optional[Path] = None) -> str:
     """État de l'index en une phrase."""
     status = index_status(path)
     if status is None:
         return "Aucun index pour l'instant"
     count, todo, stage = status
-    total = f"{count:,} éléments indexés".replace(",", "\u202f")
+    total = f"{_thousands(count)} éléments indexés"
     if not todo:
         return f"{total}, à jour"
-    steps = {1: "vos documents", 2: "le dossier personnel", 3: "les fichiers cachés", 4: "le système et les disques"}
-    return f"{total}, en cours : {steps.get(stage, '')}"
+    return f"{total}, en cours : {_STAGE_NAMES.get(stage, '')}"

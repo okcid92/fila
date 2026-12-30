@@ -291,4 +291,5 @@ list.spotlight-results > row:selected { background: @accent; color: #fff; }
 .spotlight-result-sub { font-size: 11.500px; color: @fg_dim; }
 .spotlight-badge { font-size: 11.500px; color: @fg_dim; }
 list.spotlight-results > row:selected .spotlight-result-sub, list.spotlight-results > row:selected .spotlight-badge { color: rgba(255,255,255,0.85); }
+.spotlight-index { padding: 8px 14px 10px; font-size: 11.500px; color: @fg_dim; }
 .spotlight-answer { font-size: 26px; font-weight: 300; }

@@ -32,8 +32,9 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
+from app_icons import app_icon_image
 from calculator import safe_calculate
-from file_index import index_status, search_index
+from file_index import index_status, progress_text, search_index
 from file_model import folder_icon_name
 from file_ops import open_with_default_app, run_command_in_terminal
 from finder_dialogs import MacDialog, push_button
@@ -56,6 +57,7 @@ MAX_RESULTS = 8
 FILES_WAIT = 0.015  # secondes
 MAX_APPS = 4  # laisse de la place aux fichiers
 DEBOUNCE_MS = 90
+INDEX_STATUS_MS = 3000
 
 
 @dataclass
@@ -139,6 +141,11 @@ def _scan_desktop_apps() -> list[DesktopApp]:
     return apps
 
 
+def _app_gicon(name: str) -> Gio.Icon:
+    """Icône d'un fichier .desktop : nom dans le thème ou chemin absolu."""
+    return Gio.FileIcon.new(Gio.File.new_for_path(name)) if name.startswith("/") else Gio.ThemedIcon.new(name)
+
+
 def _file_icon(name: str) -> str:
     """Icône de type déduite du nom seul, sans accès au disque."""
     ctype, _uncertain = Gio.content_type_guess(display_text(name), None)
@@ -188,6 +195,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._row_to_result_idx: dict[int, int] = {}
         self._search_token = 0
         self._debounce_id = 0
+        self._index_timer = 0
         self._allow_focus_hide = False
         self._confirm_open = False
         # Texte de recherche ayant produit les résultats affichés
@@ -263,6 +271,14 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._results_list.set_visible(False)
         shell.append(self._results_list)
 
+        # Rappel discret tant que tous les fichiers ne sont pas indexés
+        self._index_bar = Gtk.Box(spacing=8, visible=False)
+        self._index_bar.add_css_class("spotlight-index")
+        self._index_bar.append(Gtk.Spinner(spinning=True))
+        self._index_label = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self._index_bar.append(self._index_label)
+        shell.append(self._index_bar)
+
         self._error_label = Gtk.Label(label="", xalign=0, wrap=True)
         self._error_label.add_css_class("permission-error-label")
         self._error_label.set_margin_start(12)
@@ -278,6 +294,28 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         key_ctrl.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key_ctrl)
         self.connect("notify::is-active", self._on_active_changed)
+
+    def _watch_index(self) -> bool:
+        """Relit l'avancement de l'index, dans un thread, tant que Spotlight est affiché."""
+        if not self.get_visible():
+            self._index_timer = 0
+            return False
+
+        def worker() -> None:
+            status = index_status()
+            ready = status is None and self._file_index.ready  # petit index en mémoire terminé
+            GLib.idle_add(self._set_index_text, "" if ready else progress_text(status))
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def _set_index_text(self, text: str) -> bool:
+        self._index_label.set_text(text)
+        self._sync_index_bar()
+        return False
+
+    def _sync_index_bar(self) -> None:
+        self._index_bar.set_visible(bool(self._index_label.get_text() and self._entry.get_text().strip()))
 
     def _load_apps_bg(self) -> None:
         apps = _scan_desktop_apps()
@@ -325,6 +363,9 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._position_near_top()
         self.present()
         self._entry.grab_focus()
+        if not self._index_timer:
+            self._watch_index()
+            self._index_timer = GLib.timeout_add(INDEX_STATUS_MS, self._watch_index)
 
         def enable_hide() -> bool:
             self._allow_focus_hide = True
@@ -413,6 +454,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
         self._clear_error()
+        self._sync_index_bar()
         token = self._new_search()
         query = entry.get_text().strip()
 
@@ -802,8 +844,10 @@ class SpotlightWindow(Gtk.ApplicationWindow):
 
             lrow = Gtk.ListBoxRow()
             hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-            icon = Gtk.Image.new_from_icon_name(res.icon_name)
-            icon.set_pixel_size(24)
+            if res.kind == "app":
+                icon = app_icon_image(_app_gicon(res.icon_name), 24)
+            else:
+                icon = Gtk.Image(icon_name=res.icon_name, pixel_size=24)
             hbox.append(icon)
 
             text_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)

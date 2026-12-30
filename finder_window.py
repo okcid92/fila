@@ -30,6 +30,7 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 import file_extras
 import finder_views
 import trash_store
+from app_icons import app_icon_image
 from app_settings import AppSettings
 from file_index import search_index
 from file_model import (
@@ -1717,8 +1718,7 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         listbox.add_css_class("sidebar-list")
         for app in apps:
             box = Gtk.Box(spacing=8, margin_top=3, margin_bottom=3)
-            if app.get_icon() is not None:
-                box.append(Gtk.Image(gicon=app.get_icon(), pixel_size=24))
+            box.append(app_icon_image(app.get_icon(), 24))
             box.append(Gtk.Label(label=app.get_display_name(), xalign=0))
             row = Gtk.ListBoxRow(child=box)
             row.app = app

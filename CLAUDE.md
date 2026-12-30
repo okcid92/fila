@@ -80,7 +80,7 @@ A location string is a local path, a remote URI (`sftp://`, `smb://`) or a virtu
 
 ### Theming
 
-`style.css` uses only named colors (`@fg`, `@accent`, `@bg_content`…). `theme.py` defines their light and dark values in a second provider that is reloaded when the appearance or accent changes. Never write a dark variant of a rule; add a color to `PALETTE` instead. Text buttons need the `push` class (use `push_button()`). Custom icons live in `icons/` and are prefixed `kms-`.
+`style.css` uses only named colors (`@fg`, `@accent`, `@bg_content`…). `theme.py` defines their light and dark values in a second provider that is reloaded when the appearance or accent changes. Never write a dark variant of a rule; add a color to `PALETTE` instead. Text buttons need the `push` class (use `push_button()`). Custom icons live in `icons/` and are prefixed `kms-`. Never give an application's icon directly to a `Gtk.Image`: GTK draws SVGs itself and some freeze the UI for 30 seconds; use `app_icon_image()` (`app_icons.py`).
 
 ### Persistent state
 

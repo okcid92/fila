@@ -30,6 +30,7 @@ kali-macos-suite/
 ├── gio_location.py          # Abstractions Gio.File / URI (local + sftp:// + smb://)
 ├── git_integration.py       # Détection dépôt/branche et bascule via `git switch`
 ├── network_gvfs.py          # Connexion sftp:// / smb:// GVfs + trousseau + clé d'hôte
+├── app_icons.py             # Icônes d'applications converties en images hors de l'interface
 ├── gdrive_rclone.py         # Intégration Google Drive via rclone (OAuth personnel)
 ├── x11_window.py            # Placement de Spotlight en haut de l'écran sous X11 (python3-xlib)
 ├── quicklook.py             # Aperçu rapide asynchrone (image, texte, PDF, média)
