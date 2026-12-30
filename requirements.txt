@@ -1,0 +1,5 @@
+# Dépendances Python pour Kali macOS Suite (Finder + Quick Look + Spotlight)
+# Les liaisons GTK4/PyGObject sont installées via APT :
+#   sudo apt install python3-gi gir1.2-gtk-4.0 python3-send2trash
+
+Send2Trash>=1.8.2
