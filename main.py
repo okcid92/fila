@@ -155,7 +155,7 @@ class FilaApp(Gtk.Application):
             self._system_dark = self._detect_dark(gtk_settings)
             for prop in ("gtk-application-prefer-dark-theme", "gtk-theme-name"):
                 gtk_settings.connect(f"notify::{prop}", self._on_system_theme_changed)
-        self._settings.connect(lambda key, _v: self._apply_theme() if key in ("appearance", "accent") else None)
+        self._settings.connect(lambda key, _v: self._apply_theme() if key in ("appearance", "accent", "reduce_transparency") else None)
         self._apply_theme()
 
         watch_clipboard(self._clipboard.add, lambda: self._settings["clipboard_history"])
@@ -180,7 +180,7 @@ class FilaApp(Gtk.Application):
             self._applying_theme = True
             gtk_settings.set_property("gtk-application-prefer-dark-theme", dark)
             self._applying_theme = False
-        theme.apply(dark, self._settings["accent"])
+        theme.apply(dark, self._settings["accent"], self._settings["reduce_transparency"])
 
     def _set_holding(self, should_hold: bool) -> None:
         if should_hold and not self._holding:

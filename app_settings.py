@@ -18,6 +18,7 @@ SETTINGS_PATH = CONFIG_DIR / "settings.json"
 DEFAULTS: dict[str, Any] = {
     "appearance": "auto",       # auto | light | dark
     "accent": "blue",
+    "reduce_transparency": False,  # fenêtres opaques au lieu du verre (Liquid Glass)
     "view_mode": "icons",       # icons | list | columns | gallery
     "icon_size": 64,
     "sort_by": "name",          # name | kind | mtime | created | size | tags

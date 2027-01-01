@@ -14,7 +14,7 @@ window.spotlight-window {
 
 window.mac-window { background: @bg_window; }
 window.mac-window .titlebar, window.quicklook-window .titlebar { background: none; box-shadow: none; border: none; min-height: 0; padding: 0; }
-window.mac-window.csd { border-radius: 12px; }
+window.mac-window.csd { border-radius: 22px; }
 window.mac-window.maximized, window.mac-window.fullscreen { border-radius: 0; }
 
 /* ---------- Pastilles rouge / jaune / vert ---------- */
@@ -43,35 +43,37 @@ windowcontrols.mac-controls:backdrop > button > image { background: @fill_strong
 
 /* ---------- Barre d'outils ---------- */
 .mac-toolbar {
-    background: @bg_toolbar;
-    border-bottom: 1px solid @line;
+    background: none;
     padding: 0 12px;
-    min-height: 51px;
+    min-height: 56px;
 }
 .mac-toolbar button, .tab-bar button.tab-new {
     min-width: 28px; min-height: 28px;
     padding: 0 5px;
     border: none; box-shadow: none; outline-offset: -1px;
-    border-radius: 7px;
+    border-radius: 99px;
     background: transparent;
     color: @fg_dim;
+    transition: background 160ms ease-out, color 160ms ease-out;
 }
-.mac-toolbar button:hover { background: @fill; color: @fg; }
+.mac-toolbar button:hover { background: @glass_hover; color: @fg; }
 .mac-toolbar button:active, .mac-toolbar menubutton > button:checked { background: @fill_strong; color: @fg; }
 .mac-toolbar button:disabled { color: alpha(@fg_dim, 0.4); background: none; }
 .window-title { font-size: 15px; font-weight: 700; }
 
-.segmented { background: @fill; border-radius: 8px; padding: 2px; }
-.segmented > button {
-    min-height: 24px; min-width: 30px;
-    border-radius: 6px;
-    margin: 0;
+/* Capsules de verre : arête éclairée en haut, contour fin, ombre légère */
+.glass-capsule, .segmented {
+    background: @glass;
+    border-radius: 99px;
+    padding: 3px;
+    box-shadow: inset 0 1px 0 @glass_shine, inset 0 0 0 1px @glass_edge, 0 1px 4px @glass_shadow;
 }
+.segmented > button { min-width: 32px; margin: 0; }
 .segmented > button:hover { background: transparent; }
 .segmented > button:checked {
     background: @segment;
     color: @fg;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.18);
+    box-shadow: inset 0 1px 0 @glass_shine, 0 1px 3px rgba(0,0,0,0.20);
 }
 
 /* ---------- Champs ---------- */
@@ -79,13 +81,13 @@ window.mac-window entry, window.mac-window spinbutton, window.mac-window passwor
     background: @bg_field;
     color: @fg;
     border: 1px solid @line_strong;
-    border-radius: 7px;
+    border-radius: 10px;
     min-height: 26px;
     padding: 0 8px;
     box-shadow: none;
     outline: none;
 }
-window.mac-window entry.mac-search { background: @fill; border-color: transparent; }
+window.mac-window entry.mac-search { background: @glass; border-color: transparent; border-radius: 99px; min-height: 32px; padding: 0 11px; box-shadow: inset 0 1px 0 @glass_shine, inset 0 0 0 1px @glass_edge, 0 1px 4px @glass_shadow; }
 window.mac-window entry:focus-within, window.mac-window spinbutton:focus-within {
     border-color: @accent;
     box-shadow: 0 0 0 3px alpha(@accent, 0.28);
@@ -96,11 +98,12 @@ window.mac-window button.push, window.quicklook-window button.push, .preview-col
     background: @bg_field;
     background-image: none;
     color: @fg;
-    border: 1px solid @line_strong;
-    border-radius: 7px;
-    min-height: 24px;
-    padding: 1px 13px;
-    box-shadow: 0 1px 1px rgba(0,0,0,0.05);
+    border: 1px solid @glass_edge;
+    border-radius: 99px;
+    min-height: 26px;
+    padding: 1px 15px;
+    box-shadow: inset 0 1px 0 @glass_shine, 0 1px 3px @glass_shadow;
+    transition: background 160ms ease-out;
     font-weight: 400;
 }
 window.mac-window button.push:hover, window.quicklook-window button.push:hover, .preview-column button:hover { background: @fill_strong; }
@@ -110,8 +113,8 @@ window.mac-window button.push.suggested-action:hover, window.mac-window button.p
 window.mac-window button.push:disabled { opacity: 0.45; }
 window.mac-window dropdown > button {
     background: @bg_field; background-image: none;
-    color: @fg; border: 1px solid @line_strong; border-radius: 7px;
-    min-height: 24px; padding: 1px 8px; box-shadow: none; font-weight: 400;
+    color: @fg; border: 1px solid @line_strong; border-radius: 99px;
+    min-height: 24px; padding: 1px 12px; box-shadow: none; font-weight: 400;
 }
 switch { background: @fill_strong; border: none; min-height: 20px; border-radius: 99px; }
 switch:checked { background: @accent; }
@@ -123,11 +126,17 @@ scale > trough > highlight { margin: 0; min-width: 0; background: @accent; min-h
 scale > trough > slider { background: #fff; min-width: 14px; min-height: 14px; margin: -6px; border: 1px solid @line_strong; box-shadow: 0 1px 2px rgba(0,0,0,0.2); border-radius: 99px; }
 progressbar > trough { background: @fill_strong; min-height: 5px; border-radius: 9px; border: none; }
 progressbar > trough > progress { margin: 0; background: @accent; min-height: 5px; border-radius: 9px; border: none; }
-paned > separator { background: @line; min-width: 1px; }
+paned.horizontal > separator { background: none; border: none; box-shadow: none; min-width: 8px; }
 
 /* ---------- Barre latérale ---------- */
-.mac-sidebar { background: @bg_sidebar; }
-.mac-sidebar .sidebar-top { min-height: 51px; padding: 0 12px; }
+/* Panneau de verre posé dans la fenêtre, coins concentriques aux siens */
+.mac-sidebar {
+    background: @bg_sidebar;
+    margin: 8px 0 8px 8px;
+    border-radius: 15px;
+    box-shadow: inset 0 1px 0 @glass_shine, inset 0 0 0 1px @glass_edge, 0 1px 4px @glass_shadow;
+}
+.mac-sidebar .sidebar-top { min-height: 44px; padding: 0 10px; }
 .mac-sidebar .sidebar-content { padding: 0 9px 12px 9px; }
 .sidebar-section-title { font-size: 11px; font-weight: 700; color: @fg_dim; padding: 10px 8px 3px 8px; }
 .mac-sidebar button {
@@ -136,7 +145,7 @@ paned > separator { background: @line; min-width: 1px; }
 }
 .mac-sidebar button:hover { background: @fill_strong; color: @fg; }
 list.sidebar-list { background: transparent; color: @fg; }
-list.sidebar-list > row { border-radius: 6px; margin: 0; padding: 0 8px; min-height: 28px; }
+list.sidebar-list > row { border-radius: 9px; margin: 0; padding: 0 8px; min-height: 28px; }
 list.sidebar-list > row:hover { background: transparent; }
 list.sidebar-list > row:selected { background: @fill_strong; color: @fg; }
 list.sidebar-list > row image { color: @accent; }
@@ -153,24 +162,27 @@ button.tag-toggle:hover { box-shadow: 0 0 0 2px @line_strong; }
 .accent-dot { min-width: 20px; min-height: 20px; padding: 0; margin: 0 3px; border-radius: 99px; border: none; box-shadow: inset 0 0 0 1px rgba(0,0,0,0.14); color: #fff; -gtk-icon-size: 12px; }
 
 /* ---------- Onglets & barre de recherche ---------- */
-.tab-bar { background: @bg_window; border-bottom: 1px solid @line; padding: 3px 6px; }
-.tab { border-radius: 7px; padding: 0 6px; min-height: 26px; color: @fg_dim; }
+.tab-bar { background: none; padding: 0 8px 6px 8px; }
+.tab { border-radius: 99px; padding: 0 8px; min-height: 28px; color: @fg_dim; }
 .tab:hover { background: @fill; }
-.tab.current { background: @segment; color: @fg; box-shadow: 0 1px 2px rgba(0,0,0,0.14); }
+.tab.current { background: @segment; color: @fg; box-shadow: inset 0 1px 0 @glass_shine, 0 1px 3px @glass_shadow; }
 .tab button { min-width: 16px; min-height: 16px; padding: 0; border: none; background: none; box-shadow: none; border-radius: 5px; color: @fg_dim; -gtk-icon-size: 12px; }
 .tab button:hover { background: @fill_strong; }
-.scope-bar { background: @bg_panel; border-bottom: 1px solid @line; padding: 5px 12px; }
+.scope-bar { background: none; padding: 0 12px 6px 12px; }
 .scope-bar > label { color: @fg_dim; font-size: 12px; }
-.scope-bar > button { min-height: 22px; padding: 0 10px; border: none; box-shadow: none; background: none; border-radius: 6px; font-size: 12px; font-weight: 500; color: @fg; }
+.scope-bar > button { min-height: 22px; padding: 0 10px; border: none; box-shadow: none; background: none; border-radius: 99px; font-size: 12px; font-weight: 500; color: @fg; }
 .scope-bar > button:hover { background: @fill; }
 .scope-bar > button:checked { background: @fill_strong; }
 
 /* ---------- Vues ---------- */
-.content-area, .miller-columns-container, .miller-column { background: @bg_content; color: @fg; }
+/* Une seule couche de fond : empilées, les couleurs translucides deviendraient opaques */
+.content-card { background: @bg_content; margin: 0 8px 0 0; border-radius: 15px; box-shadow: 0 0 0 1px @glass_edge; }
+.no-sidebar .content-card { margin-left: 8px; }
+.content-area, .miller-columns-container, .miller-column { background: none; color: @fg; }
 .miller-column { border-right: 1px solid @line; }
 listview.miller-list-view, gridview.icon-grid, listview.gallery-strip { background: transparent; color: @fg; }
 listview.miller-list-view { padding: 5px; }
-listview.miller-list-view > row { border-radius: 5px; padding: 0 7px; min-height: 24px; }
+listview.miller-list-view > row { border-radius: 8px; padding: 0 7px; min-height: 24px; }
 listview.miller-list-view > row:hover, columnview.finder-column-view > listview > row:hover { background: transparent; }
 listview.miller-list-view > row:selected { background: @fill_strong; color: @fg; }
 .miller-column.active-column listview.miller-list-view > row:selected { background: @accent; color: #fff; }
@@ -180,8 +192,8 @@ listview.miller-list-view > row:selected { background: @fill_strong; color: @fg;
 .drop-hover { background: alpha(@accent, 0.22); border-radius: 6px; }
 .group-header { font-size: 11px; font-weight: 700; color: @fg_dim; padding: 10px 8px 4px 8px; }
 
-columnview.finder-column-view { background: @bg_content; color: @fg; }
-columnview.finder-column-view > header { background: @bg_content; border-bottom: 1px solid @line; }
+columnview.finder-column-view { background: none; color: @fg; }
+columnview.finder-column-view > header { background: none; border-bottom: 1px solid @line; padding: 0 8px; }
 columnview.finder-column-view > header > button {
     background: none; border: none; box-shadow: none;
     padding: 3px 8px; min-height: 20px;
@@ -189,7 +201,7 @@ columnview.finder-column-view > header > button {
     border-right: 1px solid @line; border-radius: 0;
 }
 columnview.finder-column-view > listview { background: transparent; padding: 4px 8px; }
-columnview.finder-column-view > listview > row { min-height: 24px; border-radius: 5px; border: none; }
+columnview.finder-column-view > listview > row { min-height: 24px; border-radius: 8px; border: none; }
 columnview.finder-column-view > listview > row:nth-child(even) { background: @bg_stripe; }
 columnview.finder-column-view > listview > row:selected { background: @accent; color: #fff; }
 columnview.finder-column-view > listview > row > cell { padding: 0 8px; border: none; }
@@ -209,7 +221,7 @@ gridview.icon-grid > child:selected .icon-label { background: @accent; color: #f
 rubberband { background: alpha(@accent, 0.15); border: 1px solid alpha(@accent, 0.6); }
 
 .gallery-stage { padding: 22px; }
-.gallery-strip-area { border-top: 1px solid @line; background: @bg_panel; }
+.gallery-strip-area { border-top: 1px solid @line; background: none; }
 listview.gallery-strip { padding: 6px 10px; }
 listview.gallery-strip > row:selected { background: @fill_strong; }
 
@@ -218,18 +230,18 @@ listview.gallery-strip > row:selected { background: @fill_strong; }
 .permission-error-label { color: @danger; }
 
 /* ---------- Panneau d'aperçu & fenêtre d'informations ---------- */
-.preview-column { background: @bg_panel; color: @fg; padding: 20px 16px; border-left: 1px solid @line; }
+.preview-column { background: none; color: @fg; padding: 20px 16px; border-left: 1px solid @line; }
 .preview-filename { font-size: 15px; font-weight: 700; }
 .preview-section { font-size: 12px; font-weight: 700; margin-top: 6px; }
 .preview-key { font-size: 11.500px; color: @fg_dim; }
 .preview-val { font-size: 11.500px; }
-.settings-group { background: @bg_content; border: 1px solid @line; border-radius: 10px; }
+.settings-group { background: @bg_content; border: 1px solid @line; border-radius: 16px; }
 .settings-group > * { padding: 9px 13px; }
 .settings-group > *:not(:last-child) { border-bottom: 1px solid @line; }
 .dialog-title { font-size: 14px; font-weight: 700; }
 
 /* ---------- Barres du bas ---------- */
-.path-bar, .status-bar, .progress-bar-strip { background: @bg_toolbar; border-top: 1px solid @line; padding: 2px 10px; font-size: 11.500px; color: @fg_dim; }
+.path-bar, .status-bar, .progress-bar-strip { background: none; padding: 2px 14px; font-size: 11.500px; color: @fg_dim; }
 .path-bar { min-height: 24px; }
 .status-bar { min-height: 24px; }
 .progress-bar-strip { padding: 6px 14px; }
@@ -240,18 +252,18 @@ button.git-branch-btn { border: none; box-shadow: none; border-radius: 6px; padd
 button.git-branch-btn:hover { background: @fill_strong; }
 
 /* ---------- Menus ---------- */
-popover > contents { background: @bg_menu; color: @fg; border: 1px solid @line_strong; border-radius: 10px; padding: 5px; box-shadow: 0 10px 30px rgba(0,0,0,0.25); }
+popover > contents { background: @bg_menu; color: @fg; border: 1px solid @line_strong; border-radius: 15px; padding: 6px; box-shadow: inset 0 1px 0 @glass_shine, 0 10px 30px rgba(0,0,0,0.25); }
 popover > arrow { background: @bg_menu; border: 1px solid @line_strong; }
-popover.menu modelbutton { border-radius: 5px; min-height: 22px; padding: 1px 9px; }
+popover.menu modelbutton { border-radius: 9px; min-height: 24px; padding: 1px 9px; }
 popover.menu modelbutton:hover, popover.menu modelbutton:selected { background: @accent; color: #fff; }
 popover.menu accelerator { color: @fg_dim; }
 popover.menu modelbutton:hover accelerator { color: rgba(255,255,255,0.8); }
 popover separator { background: @line; margin: 4px 9px; min-height: 1px; }
-menubar { background: @bg_toolbar; border-bottom: 1px solid @line; color: @fg; }
+menubar { background: none; color: @fg; }
 menubar > item { padding: 2px 9px; border-radius: 5px; }
 menubar > item:selected { background: @accent; color: #fff; }
 .context-menu-box { min-width: 215px; }
-.context-menu-box button:not(.tag-toggle) { border: none; box-shadow: none; background: none; color: @fg; border-radius: 5px; padding: 1px 9px; min-height: 22px; font-weight: 400; }
+.context-menu-box button:not(.tag-toggle) { border: none; box-shadow: none; background: none; color: @fg; border-radius: 9px; padding: 1px 9px; min-height: 24px; font-weight: 400; }
 .context-menu-box button:not(.tag-toggle):hover { background: @accent; color: #fff; }
 .context-menu-box button:hover .menu-accel { color: rgba(255,255,255,0.8); }
 .context-menu-box button:disabled { color: alpha(@fg_dim, 0.5); }
@@ -260,20 +272,20 @@ menubar > item:selected { background: @accent; color: #fff; }
 
 /* ---------- Coup d'œil ---------- */
 window.quicklook-window { background: @bg_window; }
-window.quicklook-window.csd { border-radius: 12px; }
-.quicklook-header { background: @bg_toolbar; border-bottom: 1px solid @line; padding: 0 12px; min-height: 42px; }
+window.quicklook-window.csd { border-radius: 22px; }
+.quicklook-header { background: none; padding: 0 14px; min-height: 48px; }
 .quicklook-title { font-size: 13px; font-weight: 700; }
 .quicklook-text { font-family: "SF Mono", "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace; font-size: 12.500px; padding: 12px; background: @bg_content; color: @fg; }
-.quicklook-text text { background: @bg_content; color: @fg; }
+.quicklook-text text { background: none; color: @fg; }
 .quicklook-card { padding: 18px; }
 
 /* ---------- Spotlight ---------- */
 window.spotlight-window { background: transparent; box-shadow: none; }
 .spotlight-shell {
     background: @spotlight_bg;
-    border-radius: 18px;
-    border: 1px solid @line_strong;
-    box-shadow: 0 18px 44px rgba(0,0,0,0.32);
+    border-radius: 28px;
+    border: 1px solid @glass_edge;
+    box-shadow: inset 0 1px 0 @glass_shine, 0 18px 44px rgba(0,0,0,0.32);
     margin: 12px 26px 44px 26px;
     padding: 6px;
 }
@@ -282,7 +294,7 @@ entry.spotlight-entry > image { color: @fg_dim; -gtk-icon-size: 22px; margin-rig
 .spotlight-separator { background: @line; min-height: 1px; margin: 4px 8px; }
 .spotlight-browse { margin: 2px 10px; }
 list.spotlight-results { background: transparent; color: @fg; padding: 2px; }
-list.spotlight-results > row { border-radius: 9px; padding: 5px 10px; margin: 0 2px; }
+list.spotlight-results > row { border-radius: 16px; padding: 5px 10px; margin: 0 2px; }
 list.spotlight-results > row:hover { background: @fill; }
 list.spotlight-results > row.spotlight-section-row { padding: 8px 10px 3px 10px; background: transparent; }
 .spotlight-section-title { font-size: 11px; font-weight: 700; color: @fg_dim; }
@@ -293,7 +305,8 @@ list.spotlight-results > row:selected { background: @accent; color: #fff; }
 list.spotlight-results > row:selected .spotlight-result-sub, list.spotlight-results > row:selected .spotlight-badge { color: rgba(255,255,255,0.85); }
 .commit-sha { font-family: monospace; font-size: 11px; color: @fg_dim; background: @fill; border-radius: 5px; padding: 2px 6px; }
 .commit-files { font-size: 12px; }
-textview.commit-diff, textview.commit-diff > text { background: @bg_content; color: @fg; font-family: monospace; font-size: 12px; }
+textview.commit-diff > text { background: none; }
+textview.commit-diff { background: @bg_content; color: @fg; font-family: monospace; font-size: 12px; }
 .disk-list { background: transparent; color: @fg; }
 .disk-list > row { padding: 6px 12px; min-height: 26px; }
 .disk-list > row:selected { background: @fill_strong; color: @fg; }

@@ -87,7 +87,7 @@ GNOME does not let a background app read the Wayland clipboard, but mirrors it t
 
 ### Theming
 
-`style.css` uses only named colors (`@fg`, `@accent`, `@bg_content`…). `theme.py` defines their light and dark values in a second provider that is reloaded when the appearance or accent changes. Never write a dark variant of a rule; add a color to `PALETTE` instead. Text buttons need the `push` class (use `push_button()`). Custom icons live in `icons/` and are prefixed `kms-`. Never give an application's icon directly to a `Gtk.Image`: GTK draws SVGs itself and some freeze the UI for 30 seconds; use `app_icon_image()` (`app_icons.py`).
+`style.css` uses only named colors (`@fg`, `@accent`, `@bg_content`…). `theme.py` defines their light and dark values in a second provider that is reloaded when the appearance or accent changes. Never write a dark variant of a rule; add a color to `PALETTE` instead. The Liquid Glass look overrides some colors with translucent ones (`GLASS`) and adds `backdrop-filter` (`GLASS_CSS`), only when `glass_supported()` (GTK 4.24+ and a Wayland compositor with `ext-background-effect`, e.g. GNOME 51) and `reduce_transparency` is off; elsewhere everything stays opaque. Translucent backgrounds add up when nested, so only `.content-card` paints `@bg_content` in the Finder, and its children stay transparent. Text buttons need the `push` class (use `push_button()`). Custom icons live in `icons/` and are prefixed `kms-`. Never give an application's icon directly to a `Gtk.Image`: GTK draws SVGs itself and some freeze the UI for 30 seconds; use `app_icon_image()` (`app_icons.py`).
 
 ### Persistent state
 

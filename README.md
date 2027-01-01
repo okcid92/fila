@@ -23,7 +23,7 @@ kali-macos-suite/
 ├── file_tags.py             # Tags de couleur (attribut étendu user.xdg.tags)
 ├── trash_store.py           # Corbeille freedesktop : remettre, supprimer, vider
 ├── app_settings.py          # Réglages persistés (settings.json)
-├── theme.py                 # Palette clair/sombre, couleur d'accent, icônes
+├── theme.py                 # Palette clair/sombre, verre (Liquid Glass), couleur d'accent, icônes
 ├── thumbnails.py            # Vignettes asynchrones (images, PDF, vidéos)
 ├── icons/                   # Dossiers et icônes de barre d'outils de l'application
 ├── file_ops.py              # Opérations fichiers sécurisées (anti-récursion, lexists, lots)
@@ -152,7 +152,7 @@ python3 main.py --quit
 | `Ctrl+H` ou `Ctrl+Maj+.`             | Fichiers cachés                                              |
 | `Ctrl+Alt+S` / `Ctrl+Maj+P`          | Barre latérale / panneau d'aperçu                            |
 | `Ctrl+Maj+H` / `O` / `D` / `F`       | Dossier personnel / Documents / Bureau / Récents             |
-| `Ctrl+,`                             | Réglages (apparence, couleur d'accentuation, options)        |
+| `Ctrl+,`                             | Réglages (apparence, accentuation, transparence, options)    |
 | `Ctrl+Espace` / `Ctrl+Q`             | Spotlight / quitter                                          |
 
 ### Ouvrir un chemin (Spotlight)

@@ -452,6 +452,10 @@ class SettingsWindow(MacDialog):
         looks = self._group()
         self._row(looks, "Apparence", self._choice("appearance", (("auto", "Automatique"), ("light", "Clair"), ("dark", "Sombre"))))
         self._row(looks, "Couleur d'accentuation", self._accents())
+        opaque = Gtk.Switch(active=settings["reduce_transparency"], valign=Gtk.Align.CENTER)
+        opaque.set_tooltip_text("Remplace l'effet de verre par des fonds opaques")
+        opaque.connect("notify::active", lambda s, _p: settings.set("reduce_transparency", s.get_active()))
+        self._row(looks, "Réduire la transparence", opaque)
 
         self.body.append(_section("Finder"))
         general = self._group()

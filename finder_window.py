@@ -338,6 +338,7 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         shown = self._settings["show_sidebar"]
         self._sidebar.set_visible(shown)
         self._toolbar_controls.set_visible(not shown)
+        (self._paned.remove_css_class if shown else self._paned.add_css_class)("no-sidebar")
         self._menu_bar.set_visible(self._settings["show_menu_bar"])
         self._path_bar.set_visible(self._settings["show_path_bar"])
         self._status_bar.set_visible(self._settings["show_status_bar"])
@@ -346,13 +347,20 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         bar = Gtk.Box(spacing=8)
         bar.add_css_class("mac-toolbar")
 
+        def capsule() -> Gtk.Box:
+            box = Gtk.Box(valign=Gtk.Align.CENTER)
+            box.add_css_class("glass-capsule")
+            return box
+
         def button(icon: str, tip: str, action: str) -> Gtk.Button:
             btn = Gtk.Button(icon_name=icon, tooltip_text=tip, action_name=action, valign=Gtk.Align.CENTER, focus_on_click=False)
-            bar.append(btn)
+            history.append(btn)
             return btn
 
         self._toolbar_controls = window_controls()
         bar.append(self._toolbar_controls)
+        history = capsule()
+        bar.append(history)
         self._back_btn = button("go-previous-symbolic", "Précédent (Alt+←)", "win.back")
         self._fwd_btn = button("go-next-symbolic", "Suivant (Alt+→)", "win.forward")
 
@@ -377,12 +385,14 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
 
         def menu_button(icon: str, tip: str, menu: Gio.Menu) -> None:
             btn = Gtk.MenuButton(icon_name=icon, tooltip_text=tip, menu_model=menu, valign=Gtk.Align.CENTER)
-            bar.append(btn)
+            actions.append(btn)
 
+        actions = capsule()
+        bar.append(actions)
         menu_button("kms-group-symbolic", "Trier et grouper", sort_menu())
         self._tag_btn = Gtk.MenuButton(icon_name="kms-tag-symbolic", tooltip_text="Tags", valign=Gtk.Align.CENTER)
         self._tag_btn.set_create_popup_func(self._build_tag_popover)
-        bar.append(self._tag_btn)
+        actions.append(self._tag_btn)
         menu_button("kms-more-symbolic", "Plus d'actions", main_menu())
 
         self._search_entry = Gtk.SearchEntry(placeholder_text="Rechercher", width_chars=16, valign=Gtk.Align.CENTER)
@@ -461,7 +471,8 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         self._stack.add_named(self._miller_scroll, "columns")
 
         self._preview_slot = Gtk.Box()
-        row = Gtk.Box(vexpand=True)
+        row = Gtk.Box(vexpand=True, overflow=Gtk.Overflow.HIDDEN)  # coins arrondis
+        row.add_css_class("content-card")
         row.append(self._stack)
         row.append(self._preview_slot)
         return row
