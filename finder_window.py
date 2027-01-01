@@ -170,6 +170,8 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         self._undo = UndoStack()
         self._active_popover: Optional[Gtk.Popover] = None
         self._batch_cancel: Optional[threading.Event] = None
+        self._running_ops = 0
+        self._closed = False
         self._volumes = Gio.VolumeMonitor.get()
         self._volume_handlers = [
             self._volumes.connect(sig, lambda *_a: self._rebuild_sidebar()) for sig in ("mount-added", "mount-removed", "mount-changed")
@@ -182,10 +184,17 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         keys.connect("key-pressed", self._on_key_pressed)
         self.add_controller(keys)
         settings.connect(self._on_setting_changed)
-        self.connect("destroy", self._on_destroy)
+        # Pas « destroy » : il n'est émis qu'une fois la dernière référence Python disparue
+        self.connect("close-request", self._on_close_request)
         self._navigate_to(start, push_history=False)
 
-    def _on_destroy(self, _win: Gtk.Widget) -> None:
+    @property
+    def is_working(self) -> bool:
+        """Une opération qu'il ne faut pas interrompre est en cours (copie, archive, pull…)."""
+        return self._batch_cancel is not None or self._running_ops > 0 or self._git_pulling
+
+    def _on_close_request(self, _win: Gtk.Window) -> bool:
+        self._closed = True
         self._settings.disconnect(self._on_setting_changed)
         for handler in self._volume_handlers:
             self._volumes.disconnect(handler)
@@ -197,6 +206,7 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         if self._monitor is not None:
             self._monitor.cancel()
             self._monitor = None
+        return False
 
     @property
     def _tab(self) -> Tab:
@@ -923,6 +933,8 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
 
     def _refresh_current_view(self, select: Optional[list[str]] = None) -> None:
         """Recharge la vue. Sans `select`, la sélection actuelle est conservée."""
+        if self._closed:  # opération terminée après la fermeture de la fenêtre
+            return
         self._pending_select = [it.path for it in self._selected_items] if select is None else list(select)
         self._cancel_loads()
         self._load_token += 1
@@ -1434,7 +1446,13 @@ class FinderWindow(IntegrationsMixin, ContextMenuMixin, Gtk.ApplicationWindow):
         """Opération en arrière-plan, puis `on_success` dans le thread GTK."""
         if busy:
             self._set_status(busy)
-        run_async(fn, on_success, self._fail)
+        self._running_ops += 1
+
+        def finish(callback: Callable[[Any], None], value: Any) -> None:
+            self._running_ops -= 1
+            callback(value)
+
+        run_async(fn, lambda result: finish(on_success, result), lambda err: finish(self._fail, err))
 
     def _toggle_tag(self, paths: list[str], tag: str) -> None:
         def done(_added: bool) -> None:

@@ -209,15 +209,25 @@ class FilaApp(Gtk.Application):
                 initial_path=initial_path,
                 on_toggle_spotlight=self._toggle_spotlight,
             )
-            self._finder.connect("destroy", self._on_finder_destroyed)
+            self._finder.connect("close-request", self._on_finder_closed)
         elif initial_path and os.path.isdir(initial_path):
             self._finder._navigate_to(initial_path)
         return self._finder
 
-    def _on_finder_destroyed(self, _win: Gtk.Widget) -> None:
+    def _on_finder_closed(self, finder: FinderWindow) -> bool:
+        """Oublie la fenêtre fermée : la réafficher la rendrait impossible à refermer."""
         self._finder = None
-        if not self._resident:
+        if not self._quit_if_idle(finder):
+            GLib.timeout_add(300, lambda: not self._quit_if_idle(finder))
+        return False
+
+    def _quit_if_idle(self, closed: FinderWindow) -> bool:
+        """Quitte après la fermeture du Finder ; False s'il faut attendre la fin d'une opération."""
+        if closed.is_working:
+            return False
+        if self._finder is None and not self._resident:
             self.quit()
+        return True
 
     def _open_folder_in_finder(self, path: str) -> None:
         finder = self._ensure_finder()
