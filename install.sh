@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installe Fila pour l'utilisateur courant, sans sudo.
 #   ./install.sh               application, icône et lanceur
-#   ./install.sh --raccourcis  et raccourcis GNOME : Alt+Espace (Spotlight), Super+E (Finder)
+#   ./install.sh --raccourcis  et raccourcis GNOME : Alt+Espace (Spotlight), Super+E (Finder),
+#                              avec Fila prêt en arrière-plan dès l'ouverture de session
 #   ./install.sh --par-defaut  et gestionnaire de fichiers par défaut
 set -euo pipefail
 
@@ -28,7 +29,7 @@ install -m 644 "$SRC"/*.py "$SRC/style.css" "$APP/"
 install -D -m 644 "$SRC/icons/hicolor/scalable/apps/org.kali.Fila.svg" \
     "$DATA/icons/hicolor/scalable/apps/org.kali.Fila.svg"
 
-printf '#!/bin/sh\nexec python3 "%s/main.py" "$@"\n' "$APP" > "$BIN"
+sed "s|@APP@|$APP|" "$SRC/fila.sh" > "$BIN"
 chmod 755 "$BIN"
 # Chemin complet : ~/.local/bin n'est pas toujours dans le PATH de la session
 sed "s|^Exec=fila|Exec=$BIN|" "$SRC/fila.desktop" > "$DESKTOP"
@@ -94,4 +95,9 @@ if "<Alt>space" in menu:
 Gio.Settings.sync()
 print("Raccourcis : Alt+Espace (Spotlight), Super+E (Finder)")
 PY
+    # Sans cela, le premier appui après l'ouverture de session charge toute l'application
+    AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+    install -d "$AUTOSTART"
+    printf '[Desktop Entry]\nType=Application\nName=Fila\nIcon=org.kali.Fila\nExec=%s --background\nNoDisplay=true\n' "$BIN" \
+        > "$AUTOSTART/org.kali.Fila.desktop"
 fi

@@ -86,7 +86,7 @@ Paquets Debian/Kali installés par `setup.sh` :
 
 ```bash
 ./install.sh               # application, icône et lanceur dans ~/.local
-./install.sh --raccourcis  # et les raccourcis GNOME
+./install.sh --raccourcis  # et les raccourcis GNOME, avec Fila prêt dès l'ouverture de session
 ./install.sh --par-defaut  # et Fila comme gestionnaire de fichiers par défaut
 ```
 
@@ -115,6 +115,9 @@ python3 main.py --finder --path ~/Documents
 
 # Afficher / masquer Spotlight (bascule si l'instance tourne déjà)
 python3 main.py --spotlight
+
+# Se préparer en arrière-plan, sans ouvrir de fenêtre
+python3 main.py --background
 
 # Quitter proprement l'instance résidente
 python3 main.py --quit
@@ -155,6 +158,10 @@ python3 main.py --quit
 | `Ctrl+,`                             | Réglages (apparence, accentuation, transparence, options)    |
 | `Ctrl+Espace` / `Ctrl+Q`             | Spotlight / quitter                                          |
 
+### À la souris (Spotlight)
+
+Un clic sur un résultat fait la même chose qu'`Entrée` : il ouvre l'application ou le fichier, et entre dans un dossier. Les commandes et actions système demandent toujours une confirmation.
+
 ### Ouvrir un chemin (Spotlight)
 
 Tapez un chemin : `~/Documents/`, `/etc/hosts`, `Documents/notes.txt` (relatif au dossier personnel) ou `file://…`. `Tab` complète le chemin, `Entrée` ouvre le dossier dans le Finder ou le fichier avec son application. Commencez un nom par `.` pour voir les fichiers cachés.
@@ -177,7 +184,9 @@ Tapez un chemin : `~/Documents/`, `/etc/hosts`, `Documents/notes.txt` (relatif a
 gsettings reset org.gnome.desktop.wm.keybindings activate-window-menu
 ```
 
-**Xfce** : **Paramètres** → **Clavier** → **Raccourcis d'applications** → **Ajouter**, avec les commandes `fila --spotlight` et `fila --finder`.
+Cette option lance aussi `fila --background` à l'ouverture de session, pour que Spotlight réponde dès le premier appui. Pour l'éviter, supprimez `~/.config/autostart/org.kali.Fila.desktop`.
+
+**Xfce** : **Paramètres** → **Clavier** → **Raccourcis d'applications** → **Ajouter**, avec les commandes `fila --spotlight` et `fila --finder`. Pour une réponse immédiate dès le premier appui, ajoutez `fila --background` aux applications lancées au démarrage de la session.
 
 ---
 

@@ -225,6 +225,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._search_token = 0
         self._debounce_id = 0
         self._index_timer = 0
+        self._last_click = 0  # heure du dernier clic sur un résultat (µs)
         self._allow_focus_hide = False
         self._confirm_open = False
         # Texte de recherche ayant produit les résultats affichés
@@ -298,7 +299,7 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._results_list = Gtk.ListBox()
         self._results_list.add_css_class("spotlight-results")
         self._results_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
-        self._results_list.set_activate_on_single_click(False)
+        self._results_list.set_activate_on_single_click(True)
         self._results_list.connect("row-activated", self._on_row_activated)
         self._results_list.set_visible(False)
         shell.append(self._results_list)
@@ -1239,6 +1240,14 @@ class SpotlightWindow(Gtk.ApplicationWindow):
         self._execute_selected()
 
     def _on_row_activated(self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
+        """Clic sur un résultat : même effet qu'Entrée."""
+        # Le clic a pris le focus : le rendre au champ pour pouvoir continuer à taper
+        self._entry.get_delegate().grab_focus_without_selecting()
+        # Le second clic d'un double-clic toucherait la liste que le premier vient d'afficher
+        now = GLib.get_monotonic_time()
+        elapsed, self._last_click = now - self._last_click, now
+        if elapsed < self.get_settings().get_property("gtk-double-click-time") * 1000:
+            return
         idx = self._row_to_result_idx.get(row.get_index())
         if idx is not None and 0 <= idx < len(self._current_results):
             self._run_result(self._current_results[idx])

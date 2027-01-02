@@ -17,10 +17,7 @@ install -d "$APP" "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$R
 install -m 644 "$SRC"/*.py "$SRC/style.css" "$APP/"
 (cd "$SRC" && find icons -name '*.svg' -exec install -D -m 644 {} "$APP/{}" \;)
 
-cat > "$PKG/usr/bin/$NAME" <<SH
-#!/bin/sh
-exec python3 /usr/share/$NAME/main.py "\$@"
-SH
+sed "s|@APP@|/usr/share/$NAME|" "$SRC/fila.sh" > "$PKG/usr/bin/$NAME"
 chmod 755 "$PKG/usr/bin/$NAME"
 
 install -m 644 "$SRC/fila.desktop" "$PKG/usr/share/applications/org.kali.Fila.desktop"

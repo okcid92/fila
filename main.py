@@ -7,6 +7,7 @@ Instance unique (Gio.ApplicationFlags.HANDLES_COMMAND_LINE) :
     python3 main.py --finder     # Ouvre / focus le Finder (avec --path optionnel)
     python3 main.py --spotlight  # Affiche / bascule Spotlight
     python3 main.py --resident   # Garde l'application résidente après fermeture du Finder
+    python3 main.py --background # Se prépare sans rien afficher (ouverture de session)
     python3 main.py --quit       # Quitte proprement l'instance en cours
 """
 
@@ -80,6 +81,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="Afficher ou masquer Spotlight (bascule si l'application tourne déjà)",
     )
     group.add_argument(
+        "--background",
+        action="store_true",
+        help="Rester prêt en arrière-plan sans ouvrir de fenêtre",
+    )
+    group.add_argument(
         "--quit",
         action="store_true",
         help="Quitter proprement l'instance en cours",
@@ -144,6 +150,11 @@ class FilaApp(Gtk.Application):
         quit_action.connect("activate", lambda _a, _p: self.quit())
         self.add_action(quit_action)
         self.set_accels_for_action("app.quit", ["<Control>q"])
+        # Appelées par le lanceur (gapplication action) quand Fila tourne déjà
+        for name, handler in (("spotlight", self._show_spotlight), ("finder", self._show_finder)):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda _a, _p, h=handler: h())
+            self.add_action(action)
 
         # « Afficher dans le dossier » : seulement si Fila est le gestionnaire par défaut
         default = Gio.AppInfo.get_default_for_type("inode/directory", False)
@@ -267,6 +278,15 @@ class FilaApp(Gtk.Application):
     def _toggle_spotlight(self) -> None:
         self._ensure_spotlight().toggle()
 
+    def _show_spotlight(self) -> None:
+        """--spotlight : bascule Spotlight et reste résident jusqu'à --quit."""
+        self._resident = True
+        self._set_holding(True)
+        self._toggle_spotlight()
+
+    def _show_finder(self, initial_path: Optional[str] = None) -> None:
+        self._raise_finder(self._ensure_finder(initial_path=initial_path))
+
     def do_activate(self) -> None:
         self._ensure_spotlight()
         finder = self._ensure_finder()
@@ -283,9 +303,14 @@ class FilaApp(Gtk.Application):
             self.quit()
             return 0
 
-        if args.resident:
+        if args.resident or args.background:
             self._resident = True
             self._set_holding(True)
+
+        if args.background:
+            # Créer la surface d'avance : la première ouverture est alors aussi rapide que les autres
+            self._ensure_spotlight().realize()
+            return 0
 
         if args.service:
             # Laisser le temps à l'appel D-Bus d'arriver, puis s'arrêter si rien ne s'ouvre
@@ -314,15 +339,11 @@ class FilaApp(Gtk.Application):
                 _warn(command_line, f"Avertissement : dossier introuvable : {args.path}\n")
 
         if args.spotlight:
-            # En mode spotlight seul, rester résident tant que l'utilisateur ne lance pas --quit
-            self._resident = True
-            self._set_holding(True)
-            self._ensure_spotlight().toggle()
+            self._show_spotlight()
             return 0
 
         if args.finder:
-            finder = self._ensure_finder(initial_path=initial_path)
-            self._raise_finder(finder)
+            self._show_finder(initial_path)
             return 0
 
         # Mode par défaut : Finder ouvert + Spotlight prêt en arrière-plan
